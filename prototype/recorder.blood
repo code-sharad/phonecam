@@ -71,6 +71,13 @@ fn editable(s: State) -> bool {
     !s.stopping && (s.mode == .Idle || s.mode == .Preview)
 }
 
+// Keep in sync with native/monitor.h, which publishes decoded frames unscaled.
+fn preview_shape(rotation: u64, quality: u64) -> (u64, u64) {
+    let landscape = (if quality == 720 { 1280u64 } else { 1920u64 },
+                     if quality == 720 { 720u64 } else { 1080u64 })
+    if rotation % 180 == 0 { landscape } else { (landscape.1, landscape.0) }
+}
+
 fn next_monitor(m: Monitor) -> Monitor {
     match m { .Off => .Meter, .Meter => .Listen, .Listen => .Off }
 }
@@ -307,4 +314,11 @@ test "session updates retain save result and timer" {
     receive(mut s, "saving\nsaved PhoneCam-a.mp4\n")
     assert s.notice == "Saved  PhoneCam-a.mp4"
     assert !editable(s)
+}
+
+test "embedded preview frames match the rotated camera resolution" {
+    assert preview_shape(0, 1080) == (1920u64, 1080u64)
+    assert preview_shape(180, 720) == (1280u64, 720u64)
+    assert preview_shape(90, 1080) == (1080u64, 1920u64)
+    assert preview_shape(270, 720) == (720u64, 1280u64)
 }

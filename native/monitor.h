@@ -17,7 +17,9 @@ pc_open(struct sc_frame_sink *sink, const AVCodecContext *ctx,
     (void) session;
     struct pc_monitor *m = (struct pc_monitor *) sink;
     if (ctx->codec_type == AVMEDIA_TYPE_VIDEO) {
-        m->rgba = av_malloc(512 * 288 * 4 + AV_INPUT_BUFFER_PADDING_SIZE);
+        // PhoneCam requests at most 1920x1080 from the camera; publish decoded
+        // frames at their native size so the embedded preview stays sharp.
+        m->rgba = av_malloc(1920 * 1080 * 4 + AV_INPUT_BUFFER_PADDING_SIZE);
         return m->rgba != NULL;
     }
     return true;
@@ -66,17 +68,21 @@ pc_push(struct sc_frame_sink *sink, const AVFrame *frame) {
         }
     } else if (now - m->last >= 48) {
         m->last = now;
-        int width = frame->width > frame->height ? 512 : 162;
-        int height = 288;
-        m->scale = sws_getCachedContext(m->scale, frame->width, frame->height,
-                                        frame->format, width, height, AV_PIX_FMT_RGBA,
-                                        SWS_FAST_BILINEAR, NULL, NULL, NULL);
+        int width = frame->width;
+        int height = frame->height;
+        if (width <= 0 || height <= 0
+                || (uint64_t) width * (uint64_t) height > 1920u * 1080u) {
+            return SC_SINK_OK;
+        }
+        m->scale = sws_getCachedContext(m->scale, width, height, frame->format,
+                                        width, height, AV_PIX_FMT_RGBA,
+                                        SWS_BILINEAR, NULL, NULL, NULL);
         if (m->scale && m->rgba) {
             uint8_t *pixels[] = {m->rgba, NULL, NULL, NULL};
             int pitch[] = {width * 4, 0, 0, 0};
             if (sws_scale(m->scale, (const uint8_t *const *) frame->data,
-                          frame->linesize, 0, frame->height, pixels, pitch) == height) {
-                pc_publish("frame", m->rgba, width * height * 4);
+                          frame->linesize, 0, height, pixels, pitch) == height) {
+                pc_publish("frame", m->rgba, (size_t) width * height * 4);
             }
         }
     }

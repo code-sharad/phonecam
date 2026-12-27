@@ -13,10 +13,11 @@ with a larger preview when the window is expanded to full screen.
 
 1. Connect the unlocked phone by USB and approve USB debugging for your
    own laptop. Click **Check connection** if prompted.
-2. Choose where the camera preview appears: **In app** embeds a low-latency
-   preview frame in PhoneCam, while **Separate** opens a scrcpy preview
-   window titled **PhoneCam Preview**. The embedded image is a preview only;
-   recordings always use the requested camera resolution.
+2. Choose where the camera preview appears: **In app** embeds a
+   camera-resolution preview frame in PhoneCam (up to 1920×1080), while
+   **Separate** opens a scrcpy preview window titled **PhoneCam Preview**.
+   The embedded image is for framing only; recordings always use the
+   requested camera resolution.
 3. Select **Rear** or **Front**, a clockwise angle and the preview microphone
    mode. Changing these settings while previewing restarts the preview.
    The same angle is applied to the video file.
@@ -104,10 +105,10 @@ is the Python standard-library media worker. It manages camera and audio
 processes, tests the mic, verifies tracks and publishes the MP4. Closing its
 stdin tells it to stop and finalize. The worker normalizes mismatched M56
 camera and audio timestamps without re-encoding video. In embedded mode a
-custom scrcpy 5.2 client publishes a 512×288 landscape or 162×288 portrait
-RGBA preview frame and audio peak into a private `phonecam-*` directory in
-`/dev/shm`; the directory is removed when the worker exits. Other preview
-settings and recordings stay at the requested resolution.
+custom scrcpy 5.2 client publishes an RGBA preview frame at the selected
+camera resolution and rotation (up to 1920×1080) plus the audio peak into a
+private `phonecam-*` directory in `/dev/shm`; the directory is removed when
+the worker exits. Recordings stay at the requested camera resolution.
 
 The preview client is built by `native/build-client` from the archived
 scrcpy v5.2 source with the frame-sink patch in `native/monitor.h`. It needs

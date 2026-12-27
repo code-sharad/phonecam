@@ -70,11 +70,11 @@ fn update_image(mut r: ui.app.Runner<ui.app.Main, Msg>, mut s: State) needs { st
     let pixels = try { std.sys.Fs.read("${s.source}/frame")? } catch {
         std.sys.IoError { .. } => return
     }
-    let width = if s.rotation % 180 == 0 { 512u64 } else { 162u64 }
-    if pixels.len() != width * 288 * 4 { return }
+    let (width, height) = preview_shape(s.rotation, s.quality)
+    if pixels.len() != width * height * 4 { return }
     let image = old
     let _ = r.with_window(ui.app.MAIN, |mut w| {
-        image = w.replace_image(old, pixels, width, 288)
+        image = w.replace_image(old, pixels, width, height)
     })
     s.image = image
     r.invalidate(ui.app.MAIN)

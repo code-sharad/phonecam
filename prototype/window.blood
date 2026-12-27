@@ -96,7 +96,7 @@ fn action_msg(s: State) -> Msg {
     else { Msg.Start(.Record) }
 }
 
-fn camera_panel(s: State, mut v: ui.View<Msg>, width: f32) {
+fn camera_panel(s: State, mut v: ui.View<Msg>, width: f32, stage_h: f32, gap: f32, wide_controls: bool) {
     let muted = v.style(ui.Style { color: .Some(color(0xbcb6b7)), font: ui.Font.sized(13.0, 0) })
     let label = v.style(ui.Style { font: ui.Font.sized(15.0, ui.FACE_MEDIUM) })
     let screen = v.style(ui.Style { bg: .Some(color(0x09090a)), radius: 10.0 })
@@ -118,8 +118,9 @@ fn camera_panel(s: State, mut v: ui.View<Msg>, width: f32) {
     let main = action_msg(s)
     let row = ui.Box { gap: 8.0, align: .Center }
     let landscape = s.rotation % 180 == 0
-    let h = std.num.min(288.0f32, width * 0.5625)
-    v.col("camera_view", ui.Box { w: .Fixed(width), gap: 14.0 }) { mut v =>
+    let h = stage_h
+    let preview_width = if wide_controls { 200.0 } else { 152.0 }
+    v.col("camera_view", ui.Box { w: .Fixed(width), gap: gap }) { mut v =>
         v.col("screen", ui.Box { h: .Fixed(h), style: screen, align: .Center, justify: .Center, gap: 10.0 }) { mut v =>
             if !s.image.is_none() && !s.stopping {
                 v.image("frame", ui.Size { w: if landscape { h * 16.0 / 9.0 } else { h * 0.5625 }, h }, s.image)
@@ -134,7 +135,7 @@ fn camera_panel(s: State, mut v: ui.View<Msg>, width: f32) {
                 }
             }
         }
-        v.row("feedback", row) { mut v =>
+        v.row("feedback", ui.Box { h: .Fixed(22.0), align: .Center, gap: 8.0 }) { mut v =>
             let shape = if landscape { "Landscape" } else { "Portrait" }
             let mic = if s.phone { "Phone mic" } else { "Laptop mic" }
             let note = if s.notice.is_empty() { "$shape  ·  $mic" } else { s.notice.clone() }
@@ -142,21 +143,39 @@ fn camera_panel(s: State, mut v: ui.View<Msg>, width: f32) {
             v.space()
             if s.mode != .Idle { v.text("clock", s.clock, label) }
         }
-        v.row("actions", row) { mut v =>
-            if !active && !testing {
-                v.row("preview", ui.Box { w: .Fixed(152.0) }) { mut v =>
-                    button(mut v, if preview { "Close preview" } else { "Preview" },
-                           .Start(.Preview), false, ready && edit)
-                }
-            }
+        v.row("actions", ui.Box {
+            h: .Fixed(48.0), align: .Center,
+            gap: if wide_controls { 12.0 } else { 8.0 },
+            justify: if wide_controls { .Center } else { .Start },
+        }) { mut v =>
             let text = if s.stopping { "Finishing…" } else if active { "Stop & save" }
                 else if testing { "Stop mic test" } else if !ready { "Check connection" } else { "Record" }
-            v.button_box("record", text, .Fill, .Fixed(48.0), action, main)
+            if wide_controls {
+                if !active && !testing {
+                    v.row("preview", ui.Box { w: .Fixed(preview_width) }) { mut v =>
+                        button(mut v, if preview { "Close preview" } else { "Preview" },
+                               .Start(.Preview), false, ready && edit)
+                    }
+                } else {
+                    v.rect("preview_slot", ui.Box { w: .Fixed(preview_width), h: .Fixed(1.0) })
+                }
+                v.row("record_slot", ui.Box { w: .Fixed(320.0), h: .Fixed(48.0) }) { mut v =>
+                    v.button_box("record", text, .Fill, .Fixed(48.0), action, main)
+                }
+            } else {
+                if !active && !testing {
+                    v.row("preview", ui.Box { w: .Fixed(preview_width) }) { mut v =>
+                        button(mut v, if preview { "Close preview" } else { "Preview" },
+                               .Start(.Preview), false, ready && edit)
+                    }
+                }
+                v.button_box("record", text, .Fill, .Fixed(48.0), action, main)
+            }
         }
         v.row("files", row) { mut v =>
             v.text("path", "~/Videos/PhoneCam", muted)
             v.space()
-            v.row("open", ui.Box { w: .Fixed(152.0) }) { mut v =>
+            v.row("open", ui.Box { w: .Fixed(preview_width) }) { mut v =>
                 button(mut v, "Open folder", .Folder, false, true)
             }
         }
@@ -164,12 +183,40 @@ fn camera_panel(s: State, mut v: ui.View<Msg>, width: f32) {
 }
 
 fn draw(s: State, mut v: ui.View<Msg>) {
-    let root = v.style(ui.Style { bg: .Some(color(0x121214)), pad: ui.Insets.all(20.0) })
-    let heading = v.style(ui.Style { font: ui.Font.sized(24.0, ui.FACE_SEMIBOLD) })
+    let background = v.style(ui.Style { bg: .Some(color(0x121214)) })
     let muted = muted_text(mut v)
-    let width = std.num.max(310.0f32, v.width() - 40.0)
+    let vw = v.width()
+    let vh = v.height()
+    // Cap the workspace width on large displays, leaving the extra space as margins.
+    let gutter = if vw >= 500.0 { 20.0 } else { 12.0 }
+    let width = std.num.max(200.0f32, std.num.min(1600.0f32, vw - gutter * 2.0))
+    let wide = width >= 840.0
+    let large = width >= 1200.0
+    let side_w = if large { 460.0 } else if width >= 1000.0 { 440.0 } else { 420.0 }
+    let column_gap = if large { 24.0 } else { 20.0 }
+    let panel_gap = if large { 16.0 } else { 14.0 }
+    let section_gap = if large { 20.0 } else { 16.0 }
+    let camera_w = if wide { width - column_gap - side_w } else { width }
+    let show_keys = width >= 410.0
+    let help_row = width <= 470.0 && s.link != .Ready
+    let header_h = if large { 34.0 } else { 32.0 }
+    let key_h = 20.0
+    let camera_chrome = 22.0 + 48.0 + 36.0 + panel_gap * 3.0
+    let natural_stage = camera_w * 0.5625
+    let help_extra = if help_row { 18.0 + section_gap } else { 0.0 }
+    let keys_extra = if show_keys { key_h + section_gap } else { 0.0 }
+    // Use spare height for the preview, but keep the whole layout scrollable in short windows.
+    let other_h = header_h + section_gap + help_extra + keys_extra + 40.0
+    let max_stage = std.num.max(180.0f32, vh - other_h - camera_chrome)
+    let stage_h = if wide { std.num.min(natural_stage, max_stage) } else { natural_stage }
+    let camera_h = stage_h + camera_chrome
+    let body_h = if wide { std.num.max(camera_h, 445.0f32) } else { camera_h + section_gap + 445.0f32 }
+    let content_h = header_h + section_gap + help_extra + body_h + keys_extra
+    // Center vertically when everything fits; taller content starts at the top and scrolls.
+    let edge = std.num.max(20.0f32, (vh - content_h) * 0.5)
+    let heading = v.style(ui.Style { font: ui.Font.sized(if large { 26.0 } else { 24.0 }, ui.FACE_SEMIBOLD) })
     let key = ui.Mods {}
-    v.scroll("scroll", ui.Box { h: .Fill, style: root, gap: 16.0 }) { mut v =>
+    v.scroll("scroll", ui.Box { h: .Fill, style: background }) { mut v =>
         v.key(.Escape, key, if s.mode == .Idle { Msg.Quit } else { Msg.Start(s.mode) })
         v.key(.Char { ch: 113u32 }, key, .Quit)
         v.key(.Char { ch: 102u32 }, key, .Lens(!s.front))
@@ -179,30 +226,43 @@ fn draw(s: State, mut v: ui.View<Msg>) {
         v.key(.Char { ch: 109u32 }, key, .MonitorMic(next_monitor(s.monitor)))
         v.key(.Char { ch: 118u32 }, key, .View(!s.embedded))
         v.key(.Space, key, action_msg(s))
-        v.row("top", ui.Box { align: .Center, gap: 16.0 }) { mut v =>
-            v.text("heading", "PhoneCam", heading)
-            if width > 700.0 { v.text("format", "${s.quality}p   /   30 fps   /   ${s.bitrate} Mbps   /   MP4", muted) }
-            v.space()
-            if width > 470.0 || s.link == .Ready { v.text("usb", guidance(s.link), muted) }
-        }
-        if width <= 470.0 && s.link != .Ready { v.text("help", guidance(s.link), muted) }
-        if width >= 840.0 {
-            let w = width - 482.0
-            v.row("body", ui.Box { gap: 20.0 }) { mut v =>
-                camera_panel(s, mut v, w)
-                monitor_panel(s, mut v, 462.0)
+        v.col("frame", ui.Box { w: .Fill, h: .Hug, align: .Center, gap: 0.0 }) { mut v =>
+            v.col("page", ui.Box { w: .Fixed(width), h: .Hug, gap: 0.0 }) { mut v =>
+                v.rect("top_gap", ui.Box { w: .Fill, h: .Fixed(edge) })
+                v.col("content", ui.Box { w: .Fill, h: .Hug, gap: section_gap }) { mut v =>
+                    v.row("top", ui.Box { h: .Fixed(header_h), align: .Center, gap: 16.0 }) { mut v =>
+                        v.text("heading", "PhoneCam", heading)
+                        if width > 700.0 { v.text("format", "${s.quality}p   /   30 fps   /   ${s.bitrate} Mbps   /   MP4", muted) }
+                        v.space()
+                        if width > 470.0 || s.link == .Ready { v.text("usb", guidance(s.link), muted) }
+                    }
+                    if help_row {
+                        v.row("help_row", ui.Box { align: .Center, gap: 0.0 }) { mut v =>
+                            v.text("help", guidance(s.link), muted)
+                        }
+                    }
+                    if wide {
+                        v.row("body", ui.Box { gap: column_gap }) { mut v =>
+                            camera_panel(s, mut v, camera_w, stage_h, panel_gap, camera_w >= 700.0)
+                            monitor_panel(s, mut v, side_w)
+                        }
+                    } else {
+                        camera_panel(s, mut v, width, stage_h, panel_gap, width >= 700.0)
+                        monitor_panel(s, mut v, width)
+                    }
+                    if show_keys {
+                        v.row("keys_row", ui.Box { h: .Fixed(key_h), align: .Center, gap: 0.0 }) { mut v =>
+                            let keys = if width >= 720.0 {
+                                "Space   Record / stop       P   Preview       R   Rotate       F   Flip       M   Mic       V   View"
+                            } else {
+                                "Space   Record / stop       P   Preview       R   Rotate       F   Flip"
+                            }
+                            v.text("keys", keys, muted)
+                        }
+                    }
+                }
+                v.rect("bottom_gap", ui.Box { w: .Fill, h: .Fixed(edge) })
             }
-        } else {
-            camera_panel(s, mut v, width)
-            monitor_panel(s, mut v, width)
-        }
-        if width >= 410.0 {
-            let keys = if width >= 720.0 {
-                "Space   Record / stop       P   Preview       R   Rotate       F   Flip       M   Mic       V   View"
-            } else {
-                "Space   Record / stop       P   Preview       R   Rotate       F   Flip"
-            }
-            v.text("keys", keys, muted)
         }
     }
 }

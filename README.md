@@ -7,6 +7,10 @@ output is not part of this release.
 
 ## Preview
 
+PhoneCam adapts to the window: the camera and settings stack in a narrow
+window, sit side by side on wider windows, and the workspace centers itself
+with a larger preview when the window is expanded to full screen.
+
 1. Connect the unlocked phone by USB and approve USB debugging for your
    own laptop. Click **Check connection** if prompted.
 2. Choose where the camera preview appears: **In app** embeds a low-latency

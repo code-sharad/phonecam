@@ -55,6 +55,31 @@ priv fn preview(front: bool) -> std.sys.IoChild needs { std.sys.Process } fails 
     })?
 }
 
+fn update_image(mut r: ui.app.Runner<ui.app.Main, Msg>, mut s: State) needs { std.sys.Fs, ui.WindowHost } {
+    let old = s.image
+    if !s.embedded || s.stopping || s.source.is_empty() || (s.mode != .Preview && s.mode != .Record) {
+        if !old.is_none() {
+            let _ = r.with_window(ui.app.MAIN, |mut w| { w.release_image(old) })
+            s.image = ui.ImageId.none()
+            r.invalidate(ui.app.MAIN)
+        }
+        return
+    }
+    if !s.frame_due { return }
+    s.frame_due = false
+    let pixels = try { std.sys.Fs.read("${s.source}/frame")? } catch {
+        std.sys.IoError { .. } => return
+    }
+    let width = if s.rotation % 180 == 0 { 512u64 } else { 162u64 }
+    if pixels.len() != width * 288 * 4 { return }
+    let image = old
+    let _ = r.with_window(ui.app.MAIN, |mut w| {
+        image = w.replace_image(old, pixels, width, 288)
+    })
+    s.image = image
+    r.invalidate(ui.app.MAIN)
+}
+
 pub fn main() -> u8 {
     provide { std.sys.Host, ui.WindowHost } {
         let link = detect()
@@ -77,8 +102,26 @@ pub fn main() -> u8 {
         }
         let child: Option<std.sys.IoChild> = .None
         defer { if move child is .Some(c) { finish(move c) } }
-        ui.app.run("PhoneCam", 560.0, 532.0, State { link }, draw,
-            |mut s, move msg, mut cmds| { update(mut s, msg, mut cmds, mut child) })
+        let s = State { link }
+        let home = std.sys.Env.var("HOME") ?? "."
+        let base = std.sys.Env.var("XDG_STATE_HOME") ?? "$home/.local/state"
+        let dir = "$base/phonecam"
+        load_settings(mut s, dir)
+        let saved = preferences(s)
+        let r = ui.app.Runner.open<ui.app.Main, Msg>()
+        defer r.close()
+        while r.next(mut s,
+            |_state, mut sh| { sh.window(ui.app.MAIN, "PhoneCam", 1040.0, 600.0) },
+            |_id, state, mut v| { draw(state, mut v) },
+            |mut state, move msg, mut cmds| { update(mut state, msg, mut cmds, mut child) }) {
+            let current = preferences(s)
+            if current != saved {
+                saved = current.clone()
+                if !save_settings(dir, current) { s.notice = "Could not save preferences." }
+            }
+            update_image(mut r, mut s)
+        }
+        0u8
     }
 }
 

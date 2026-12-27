@@ -1,0 +1,18 @@
+PhoneCam preview client
+
+native/phonecam-client is built from Genymobile scrcpy v5.2:
+  https://github.com/Genymobile/scrcpy/tree/v5.2
+  Archive SHA-256 (verified by native/build-client):
+  c920f5d70b2eec242cf8f227e68ad01a8e75e2e7328ee579940d937986f2ff34
+
+Changes made for PhoneCam (applied by native/build-client):
+- Adds native/monitor.h as a scrcpy frame sink that publishes low-resolution
+  preview RGBA frames and PCM audio peaks in the private PhoneCam session
+  directory in RAM. A slow UI misses preview frames instead of blocking capture.
+- Enables decoding and the frame sink when scrcpy's own playback or recording
+  would otherwise turn the stream off, so PhoneCam can meter/preview audio and
+  show an embedded camera image.
+- Links system FFmpeg and SDL3 libraries.
+
+scrcpy, its icon (native/scrcpy.png), and this client are licensed under the
+Apache License, Version 2.0. See native/LICENSE for the full license text.

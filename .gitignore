@@ -1,1 +1,3 @@
 /dist/
+/native/phonecam-client
+__pycache__/

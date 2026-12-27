@@ -1,0 +1,49 @@
+#!/usr/bin/env bash
+# Build only the desktop client. Keep the upstream Android server unchanged.
+set -euo pipefail
+cd "$(dirname "$0")"
+stage=$(mktemp -d)
+trap 'rm -rf "$stage"' EXIT
+archive=${1:-"$stage/scrcpy.tar.gz"}
+if [[ $# == 0 ]]; then
+    curl -fsSL https://codeload.github.com/Genymobile/scrcpy/tar.gz/refs/tags/v5.2 -o "$archive"
+fi
+echo "c920f5d70b2eec242cf8f227e68ad01a8e75e2e7328ee579940d937986f2ff34  $archive" | sha256sum -c -
+tar xzf "$archive" -C "$stage"
+src="$stage/scrcpy-5.2"
+cp monitor.h "$src/app/src/"
+python3 - "$src/app" <<'PY'
+import sys
+from pathlib import Path
+
+def edit(path, old, new):
+    file = Path(sys.argv[1]) / path
+    text = file.read_text()
+    assert text.count(old) == 1, old
+    file.write_text(text.replace(old, new))
+
+edit("meson.build", "dependencies = [", "dependencies = [\n    dependency('libswscale'),")
+edit("src/cli.c", "&& !v4l2) {", '&& !v4l2 && !getenv("PHONECAM_SESSION")) {')
+edit("src/cli.c", "!opts->audio_playback && !opts->record_filename) {",
+     '!opts->audio_playback && !opts->record_filename && !getenv("PHONECAM_SESSION")) {')
+edit("src/scrcpy.c", '#include "decoder.h"', '#include "decoder.h"\n#include "monitor.h"')
+edit("src/scrcpy.c", "bool needs_video_decoder = options->video_playback;", '''
+    bool monitor = getenv("PHONECAM_SESSION") != NULL;
+    struct pc_monitor pc_video = {.sink = {.ops = &pc_ops}};
+    struct pc_monitor pc_audio = {.sink = {.ops = &pc_ops}};
+    bool needs_video_decoder = options->video_playback || (monitor && options->video);''')
+edit("src/scrcpy.c", "bool needs_audio_decoder = options->audio_playback;",
+     "bool needs_audio_decoder = options->audio_playback || (monitor && options->audio);")
+for kind in ("audio", "video"):
+    mark = f"{kind}_decoder_initialized = true;"
+    enabled = "monitor" if kind == "audio" else "monitor && !options->video_playback"
+    edit("src/scrcpy.c", mark, mark + f"""
+        if ({enabled}) {{
+            sc_frame_source_add_sink(&s->{kind}_decoder.frame_source, &pc_{kind}.sink);
+        }}""")
+PY
+meson setup "$stage/build" "$src" --buildtype=release -Dportable=true \
+    -Dcompile_server=false -Dusb=false -Dvaapi=false
+meson compile -C "$stage/build" -j4
+install -m755 "$stage/build/app/scrcpy" phonecam-client
+install -m644 "$src/app/data/scrcpy.png" scrcpy.png

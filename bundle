@@ -5,9 +5,15 @@ mkdir -p dist
 stage=$(mktemp -d "$PWD/dist/stage.XXXXXXXX")
 trap 'rm -rf "$stage"' EXIT
 app="$stage/PhoneCam"
-mkdir -p "$app"/{lib,prototype,tools}
+[[ -x native/phonecam-client ]] || {
+    echo "Build native/phonecam-client first with native/build-client." >&2
+    exit 1
+}
+mkdir -p "$app"/{lib,native,prototype,tools}
 cp run capture.py add-launcher README.md "$app/"
 cp prototype/phonecam "$app/prototype/"
+cp native/phonecam-client native/scrcpy.png native/LICENSE native/NOTICE \
+    native/build-client native/monitor.h "$app/native/"
 cp "$HOME/.local/blood/wgpu/lib/libwgpu_native.so" "$app/lib/"
 cp -a "$HOME/.local/opt/scrcpy-linux-x86_64-v5.2/." "$app/tools/"
 tar -czf dist/PhoneCam-standalone-x86_64.tar.gz -C "$stage" PhoneCam

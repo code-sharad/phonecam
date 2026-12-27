@@ -46,6 +46,22 @@ class Media(unittest.TestCase):
             for track in ("audio", "video"):
                 self.assertAlmostEqual(float(tracks[track]["start_time"]), 0, delta=0.05)
 
+    def test_phone_audio_is_reencoded_into_mp4(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            folder = Path(tmp)
+            stage = folder / "Recovery-phone"
+            stage.mkdir()
+            raw = stage / "camera.mkv"
+            c.checked(["ffmpeg", "-v", "error", "-f", "lavfi", "-i",
+                       "color=s=1920x1080:d=1:r=30", "-f", "lavfi", "-i",
+                       "sine=d=1.2:r=48000", "-map", "0:v", "-map", "1:a",
+                       "-c:v", "libx264", "-preset", "ultrafast", "-c:a", "aac",
+                       "-shortest", str(raw)])
+            final = c.finish(folder, raw, None, "0", 3)
+            tracks, length = c.probe(final)
+            self.assertEqual(set(tracks), {"audio", "video"})
+            self.assertAlmostEqual(length, 1.0, delta=0.15)
+
     def test_sources(self):
         for rotation in ("0", "90", "180", "270"):
             for lens in ("back", "front"):
@@ -70,3 +86,114 @@ class Media(unittest.TestCase):
         self.assertIn("--no-video", check)
         self.assertIn("--audio-source=mic", check)
         self.assertIn("--no-audio-playback", check)
+
+    def test_custom_client_quality_view_and_monitor(self):
+        env = {"PHONECAM_SESSION": "/dev/shm/phonecam-test"}
+        with patch.dict(c.os.environ, env):
+            record = c.phone_command("back", "90", "phone", "record", "out.mkv",
+                                     "720", "4", "embedded", "off")
+            self.assertEqual(record[0], str(c.CLIENT))
+            self.assertIn("--no-window", record)
+            self.assertIn("--camera-size=1280x720", record)
+            self.assertIn("--video-bit-rate=4M", record)
+            self.assertIn("--capture-orientation=90", record)
+            self.assertIn("--window-title=PhoneCam Recording", record)
+            self.assertIn("--record=out.mkv", record)
+            self.assertIn("--audio-source=mic", record)
+            self.assertIn("--no-audio-playback", record)
+
+            separate = c.phone_command("front", "270", "phone", "record", "out.mkv",
+                                       "1080", "16", "separate", "off")
+            self.assertNotIn("--no-window", separate)
+            self.assertIn("--camera-size=1920x1080", separate)
+            self.assertIn("--video-bit-rate=16M", separate)
+            self.assertIn("--camera-facing=front", separate)
+
+            listen = c.phone_command("back", "0", "phone", "preview", None,
+                                     "1080", "8", "embedded", "listen")
+            self.assertIn("--no-window", listen)
+            self.assertIn("--window-title=PhoneCam Preview", listen)
+            self.assertIn("--audio-source=mic", listen)
+            self.assertNotIn("--no-audio-playback", listen)
+            self.assertFalse(any(a.startswith("--record=") for a in listen))
+
+            separate_listen = c.phone_command("back", "0", "phone", "preview", None,
+                                              "1080", "8", "separate", "listen")
+            self.assertNotIn("--no-window", separate_listen)
+            self.assertNotIn("--no-audio-playback", separate_listen)
+
+            meter = c.phone_command("back", "0", "phone", "preview", None,
+                                    "1080", "8", "embedded", "meter")
+            self.assertIn("--no-audio-playback", meter)
+            self.assertIn("--audio-source=mic", meter)
+
+            off = c.phone_command("back", "0", "phone", "preview", None,
+                                  "1080", "8", "embedded", "off")
+            self.assertIn("--no-audio", off)
+            self.assertNotIn("--audio-source=mic", off)
+
+            laptop = c.phone_command("back", "0", "laptop", "preview", None,
+                                     "720", "8", "separate", "meter")
+            self.assertIn("--no-audio", laptop)
+            self.assertNotIn("--no-window", laptop)
+
+            test = c.phone_command("back", "0", "phone", "test", "check.mka",
+                                   "720", "4", "separate", "off")
+            self.assertIn("--no-video", test)
+            self.assertIn("--no-window", test)
+            self.assertIn("--time-limit=4", test)
+            self.assertIn("--no-audio-playback", test)
+            self.assertIn("--record=check.mka", test)
+        with patch.dict(c.os.environ, {}, clear=True):
+            legacy = c.phone_command("back", "0", "phone", "preview", None)
+            self.assertEqual(legacy[0], "scrcpy")
+
+    def test_required_tools_follow_mode_and_monitor(self):
+        def required(mode, mic, monitor="off", local=False):
+            seen = []
+
+            def which(tool):
+                seen.append(tool)
+                return "/bin/" + tool
+
+            with patch.object(c.shutil, "which", side_effect=which):
+                c.require_tools(mode, mic, monitor, local)
+            return set(seen)
+
+        self.assertEqual(required("record", "phone"),
+                         {"scrcpy", "adb", "ffmpeg", "ffprobe"})
+        self.assertEqual(required("record", "laptop"),
+                         {"scrcpy", "adb", "ffmpeg", "ffprobe",
+                          "pactl", "parec", "pacat"})
+        self.assertEqual(required("test", "laptop"),
+                         {"ffmpeg", "ffplay", "pactl", "parec", "pacat"})
+        self.assertEqual(required("test", "phone"),
+                         {"scrcpy", "adb", "ffmpeg", "ffplay"})
+        self.assertEqual(required("preview", "laptop", "off", True),
+                         {"scrcpy", "adb"})
+        self.assertEqual(required("preview", "laptop", "meter", True),
+                         {"scrcpy", "adb", "pactl", "parec", "pacat"})
+        self.assertEqual(required("preview", "laptop", "listen", True),
+                         {"scrcpy", "adb", "pactl", "parec", "pacat"})
+        self.assertEqual(required("preview", "phone", "meter"),
+                         {"scrcpy", "adb"})
+        with patch.object(c.shutil, "which", side_effect=lambda tool:
+                          None if tool == "ffplay" else "/bin/" + tool):
+            with self.assertRaisesRegex(c.CaptureError, "Install ffplay"):
+                c.require_tools("test", "laptop")
+
+    def test_meter_levels(self):
+        self.assertEqual(c.level(0), -60)
+        self.assertEqual(c.level(32768), 0)
+        self.assertEqual(c.level(3277), -20)
+        with tempfile.TemporaryDirectory() as tmp:
+            peak = Path(tmp) / "peak"
+            peak.write_text("3277")
+            with patch.dict(c.os.environ, {"PHONECAM_SESSION": tmp}):
+                self.assertEqual(c.mic_level(None), c.level(3277))
+            peak.write_text("not a number")
+            with patch.dict(c.os.environ, {"PHONECAM_SESSION": tmp}):
+                self.assertEqual(c.mic_level(None), -60)
+            wav = Path(tmp) / "mic.wav"
+            wav.write_bytes((3277).to_bytes(2, "little", signed=True) * 3840)
+            self.assertEqual(c.mic_level(wav), c.level(3277))

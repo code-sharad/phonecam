@@ -1,0 +1,238 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>PhoneCam | Open-source Android webcam and video recorder for Linux</title>
+  <meta name="description" content="Use your Android phone as a Linux webcam or record to MP4. PhoneCam works offline over your local network or USB. Free and open source.">
+  <meta property="og:type" content="website">
+  <meta property="og:title" content="PhoneCam | Your best webcam is already in your pocket.">
+  <meta property="og:description" content="Skip the grainy laptop webcam. Use your Android phone for video calls and local recordings on Linux.">
+  <link rel="icon" type="image/svg+xml" href="assets/camera.svg">
+  <link rel="stylesheet" href="styles.css">
+</head>
+<body>
+  <a class="skip" href="#main">Skip to main content</a>
+  <header>
+    <a class="brand" href="#top"><img src="assets/camera.svg" alt="" width="36" height="36">PhoneCam</a>
+    <nav aria-label="Main">
+      <a href="#features">How it works</a>
+      <a href="#setup">Setup</a>
+      <a href="#faq">FAQ</a>
+    </nav>
+    <a class="github" href="https://github.com/code-sharad/phonecam">
+      <svg width="20" height="20" viewBox="0 0 16 16" fill="currentColor" aria-hidden="true">
+        <path d="M8 0C3.58 0 0 3.58 0 8c0 3.54 2.29 6.53 5.47 7.59.4.07.55-.17.55-.38v-1.49c-2.23.48-2.7-.95-2.7-.95-.36-.92-.89-1.17-.89-1.17-.73-.5.05-.49.05-.49.8.06 1.22.83 1.22.83.71 1.22 1.87.87 2.33.66.07-.52.28-.87.51-1.07-1.78-.2-3.64-.89-3.64-3.96 0-.87.31-1.59.82-2.15-.08-.2-.36-1.02.08-2.12 0 0 .67-.21 2.2.82A7.65 7.65 0 0 1 8 3.85c.68 0 1.36.09 2 .27 1.53-1.03 2.2-.82 2.2-.82.44 1.1.16 1.92.08 2.12.51.56.82 1.28.82 2.15 0 3.08-1.87 3.75-3.65 3.95.29.25.54.74.54 1.49v2.2c0 .21.15.46.55.38A8 8 0 0 0 8 0Z"/>
+      </svg>
+      GitHub
+      <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+        <path d="M5 19 19 5M6 5h13v13"/>
+      </svg>
+    </a>
+  </header>
+
+  <main id="main" tabindex="-1">
+    <div class="hero" id="top">
+      <div class="intro">
+        <h1><span>Your best webcam</span> <span>is already in your pocket.</span></h1>
+        <p>Use your Android phone as a webcam on Linux. PhoneCam’s camera feed works offline over Wi-Fi or USB.</p>
+        <div class="actions">
+          <a class="primary" href="#setup">
+            <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <path d="M12 3v12m-5-5 5 5 5-5M3 15v4a2 2 0 0 0 2 2h14a2 2 0 0 0 2-2v-4"/>
+            </svg>
+            Get PhoneCam
+          </a>
+          <a class="secondary" href="#compare">
+            <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <path d="M12 2v20M8 5H4a2 2 0 0 0-2 2v10a2 2 0 0 0 2 2h4M16 5h4a2 2 0 0 1 2 2v10a2 2 0 0 1-2 2h-4"/>
+            </svg>
+            Compare
+          </a>
+        </div>
+      </div>
+      <div class="scene">
+        <img src="assets/office.webp" width="1561" height="697" fetchpriority="high" alt="A man on a video call sees himself on his laptop. His Android phone is clipped above the screen, with its rear camera facing him.">
+        <svg class="signal" viewBox="0 0 1561 697" fill="none" stroke="currentColor" stroke-width="5" stroke-linecap="round" aria-hidden="true">
+          <path d="M898 214q8 12 0 24"/>
+          <path d="M909 206q14 20 0 40"/>
+          <path d="M920 198q20 28 0 56"/>
+        </svg>
+      </div>
+    </div>
+
+    <section id="compare">
+      <div>
+        <h2>Before you buy a webcam</h2>
+        <p>If your laptop camera leaves your face blurry or washed out, try your phone’s rear camera. Set it at eye level and face a window for softer light.</p>
+        <p class="hint" hidden>Drag the slider to compare cameras.</p>
+      </div>
+      <figure class="comparison">
+        <div class="comparison-frame">
+          <div class="comparison-laptop">
+            <img src="assets/laptop.webp" width="1280" height="720" alt="A simulated grainy laptop webcam view of a man wearing glasses.">
+            <span>Laptop</span>
+          </div>
+          <div class="comparison-phone">
+            <img src="assets/phone.webp" width="1280" height="720" alt="The same portrait with sharper detail and less noise.">
+            <span>PhoneCam</span>
+          </div>
+          <input type="range" min="0" max="100" value="35" hidden
+                 aria-label="Percentage of laptop webcam image shown instead of PhoneCam">
+          <div class="comparison-divider" aria-hidden="true">
+            <svg width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+              <path d="m9 7-5 5 5 5m6-10 5 5-5 5"/>
+            </svg>
+          </div>
+        </div>
+        <figcaption>Simulated comparison. Actual quality depends on your cameras and lighting.</figcaption>
+      </figure>
+    </section>
+
+    <section id="features">
+      <div class="flow-heading">
+        <h2>How it works</h2>
+        <p>Install the apps, pair your devices, then switch cameras in Meet or Zoom.</p>
+      </div>
+      <ol class="flow" role="list">
+        <li>
+          <div class="flow-visual" aria-hidden="true">
+            <svg width="176" height="144" viewBox="0 0 176 144" fill="none" stroke="#1259bc" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+              <rect x="23" y="56" width="108" height="65" rx="6" fill="#e7f2fc"/>
+              <rect x="31" y="64" width="92" height="49" rx="2" fill="#f7fbff"/>
+              <path d="M15 121h124v3a5 5 0 0 1-5 5H20a5 5 0 0 1-5-5z" fill="#d7e9fa"/>
+              <path d="M69 18h16v17h10L77 51 59 35h10z" fill="#e7f2fc"/>
+              <rect x="115" y="69" width="39" height="64" rx="7" fill="#e7f2fc"/>
+              <path d="M129 77h11m-11 48h11"/>
+            </svg>
+          </div>
+          <div class="flow-body">
+            <h3>Install on both devices</h3>
+            <p>Install PhoneCam Companion on Android 12+ and PhoneCam on Linux x86-64.</p>
+            <a class="flow-link" href="#setup">Install instructions</a>
+          </div>
+        </li>
+        <li id="pair">
+          <div class="flow-visual" aria-hidden="true">
+            <img src="assets/pair.webp" alt="" width="440" height="360">
+          </div>
+          <div class="flow-body">
+            <h3>Pair your phone and laptop</h3>
+            <p>Connect both devices to the same Wi-Fi network or use your phone’s hotspot. No internet is needed to pair.</p>
+            <dl>
+              <dt>Android</dt>
+              <dd>In PhoneCam Companion, tap <strong>Start listening → Pair laptop</strong>.</dd>
+              <dt>Linux</dt>
+              <dd>Open PhoneCam and choose <strong>Connect → Companion → Show QR code</strong>. Scan it with PhoneCam Companion.</dd>
+            </dl>
+          </div>
+        </li>
+        <li>
+          <div class="flow-visual" aria-hidden="true">
+            <img src="assets/call.webp" alt="" width="440" height="360">
+          </div>
+          <div class="flow-body">
+            <h3>Choose PhoneCam in your call</h3>
+            <dl>
+              <dt>Linux</dt>
+              <dd>Set <strong>Webcam</strong> to <strong>Meet / Zoom</strong>, keep <strong>Rotate</strong> at <strong>0°</strong>, and start <strong>Preview</strong>.</dd>
+              <dt>Google Meet or Zoom</dt>
+              <dd>Select <strong>PhoneCam</strong> in your meeting’s camera settings. If the meeting is already open in a browser, reload the tab first.</dd>
+            </dl>
+          </div>
+        </li>
+      </ol>
+      <p class="flow-note"><strong>Just recording?</strong> After pairing, press <strong>Record</strong> in the Linux app to save an MP4 on your computer. No call needed.</p>
+    </section>
+
+    <section id="setup">
+      <h2>Get PhoneCam</h2>
+      <ol class="steps">
+        <li>
+          <h3>Install on Linux x86-64</h3>
+          <p>You’ll need a Wayland session, Vulkan support, and <code>sudo</code> access. Run this in a terminal to install PhoneCam and set up the virtual webcam.</p>
+          <div class="command">
+            <code id="install">curl -fsSL https://raw.githubusercontent.com/<wbr>code-sharad/phonecam/main/install.sh | bash</code>
+            <button type="button" id="copy" hidden>Copy</button>
+          </div>
+          <div id="feedback" role="status"></div>
+          <p><a href="https://github.com/code-sharad/phonecam/blob/main/install.sh">Inspect the script</a> or <a href="https://github.com/code-sharad/phonecam/releases/latest">download the archive and checksums</a>.</p>
+        </li>
+        <li>
+          <h3>Install on Android 12+</h3>
+          <p>On a 64-bit ARM phone (<code>arm64-v8a</code>), <a href="https://github.com/code-sharad/phonecam/releases/latest/download/phonecam-companion-debug.apk">download the PhoneCam Companion APK</a> and open it to install.</p>
+        </li>
+      </ol>
+      <p class="setup-next">Installed both apps? <a href="#pair">Pair your phone and laptop</a>.</p>
+    </section>
+
+    <section id="faq">
+      <h2>Questions?</h2>
+      <div>
+        <details>
+          <summary>Does PhoneCam need internet?</summary>
+          <p>After installation, you can pair over Wi-Fi or a phone hotspot without an internet connection. Preview and recording also work offline, including over USB. The camera feed goes straight to your computer, with no cloud account or relay. You still need internet to download the apps or join an online meeting.</p>
+        </details>
+        <details>
+          <summary>Why isn’t PhoneCam showing up in my meeting?</summary>
+          <p>On Linux, set <strong>Webcam</strong> to <strong>Meet / Zoom</strong> and start <strong>Preview</strong> before opening your meeting. If it’s already open in a browser tab, reload the tab and check the camera list again. The virtual webcam carries video only, so pick a microphone separately.</p>
+        </details>
+        <details>
+          <summary>Can I use a USB cable instead of Wi-Fi?</summary>
+          <p>Yes. Enable USB debugging in Android’s developer options, connect a data cable and approve the debugging prompt on your phone. Choose <strong>USB</strong> in PhoneCam on Linux.</p>
+        </details>
+        <details>
+          <summary>What if I can’t scan the QR code?</summary>
+          <p>Use the six-digit pairing code instead. Once you’ve paired with Companion, you can turn off USB debugging.</p>
+        </details>
+        <details>
+          <summary>What does PhoneCam capture?</summary>
+          <p>PhoneCam records camera video and your chosen microphone, not your screen or system audio. It sends no telemetry. Pairing codes and tokens stay in memory only.</p>
+        </details>
+        <details>
+          <summary>Where are my recordings?</summary>
+          <p>PhoneCam saves MP4 files in <code>~/Videos/PhoneCam</code> on your Linux computer.</p>
+        </details>
+      </div>
+    </section>
+  </main>
+
+  <footer>
+    <a class="brand" href="#top"><img src="assets/camera.svg" alt="" width="36" height="36">PhoneCam</a>
+    <a href="https://github.com/code-sharad/phonecam/blob/main/LICENSE">Apache 2.0</a>
+    <a href="https://github.com/code-sharad/phonecam">Source</a>
+    <a href="https://github.com/code-sharad/phonecam/blob/main/CONTRIBUTING.md">Contribute</a>
+  </footer>
+
+  <script>
+    const comparison = document.querySelector('.comparison-frame');
+    const slider = comparison.querySelector('input');
+
+    function updateSplit() {
+      comparison.style.setProperty('--split', slider.value + '%');
+    }
+
+    slider.addEventListener('input', updateSplit);
+    updateSplit();
+    slider.hidden = false;
+    document.querySelector('#compare .hint').hidden = false;
+
+    const copy = document.getElementById('copy');
+    const command = document.getElementById('install');
+    const feedback = document.getElementById('feedback');
+    copy.hidden = false;
+    copy.addEventListener('click', async () => {
+      copy.disabled = true;
+      try {
+        await navigator.clipboard.writeText(command.textContent);
+        feedback.textContent = 'Command copied.';
+      } catch {
+        window.getSelection().selectAllChildren(command);
+        feedback.textContent = 'Command selected. Use your device’s Copy command.';
+      } finally {
+        copy.disabled = false;
+      }
+    });
+  </script>
+</body>
+</html>

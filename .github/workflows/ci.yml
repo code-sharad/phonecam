@@ -107,11 +107,14 @@ jobs:
           cp -r /tmp/wgpu/include/* /usr/local/include/
           cp -r /tmp/wgpu/lib/* /usr/local/lib/
           ldconfig
-      - name: Check, test, and build Blood UI
+      - name: Fetch Blood packages, check, test, and build UI
         env:
           PHONECAM_IN_BUILD: "1"
           BLOOD_CC: "${{ github.workspace }}/desktop/wgpu-cc"
-        run: ./desktop/build
+        run: |
+          export PATH="$HOME/.local/blood/$BLOOD_VERSION:$PATH"
+          (cd desktop/ui && blood pkg fetch)
+          ./desktop/build
 
   android:
     name: Android Companion

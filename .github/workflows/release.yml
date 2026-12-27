@@ -117,12 +117,14 @@ jobs:
         with:
           name: phonecam-companion-debug-apk
           path: android/app/build/outputs/apk/debug
-      - name: Build native client, Blood UI, and bundle
+      - name: Fetch Blood packages, build native client, Blood UI, and bundle
         env:
           PHONECAM_IN_BUILD: "1"
           BLOOD_CC: "${{ github.workspace }}/desktop/wgpu-cc"
         run: |
+          export PATH="$HOME/.local/blood/$BLOOD_VERSION:$PATH"
           (cd desktop/native && ./build-client)
+          (cd desktop/ui && blood pkg fetch)
           ./desktop/build
           ./desktop/bundle
       - uses: actions/upload-artifact@v4

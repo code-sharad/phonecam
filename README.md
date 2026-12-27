@@ -1,51 +1,75 @@
-# PhoneCam — Blood feasibility prototype
+# PhoneCam
 
-This Linux x86-64 prototype opens a **separate**, silent scrcpy camera
-preview. It does not record, install a webcam driver or change OBS.
+Record your Android camera and one microphone to an MP4 on Linux. PhoneCam
+uses USB, works offline and does not capture your screen or system sound.
+No OBS configuration or virtual webcam driver is required.
 
-## Run
+## Record
 
-From the extracted `PhoneCam` directory, launch `./run`. Use `./run --status`
-to check USB authorization without opening the camera (exit 0 when ready).
-Run `./add-launcher` once to add **PhoneCam (Prototype)** to your app menu.
-Repeat after moving the directory. Remove `phonecam-prototype.desktop`
-from `~/.local/share/applications` to remove the default shortcut.
-Use a local Wayland session with Vulkan support and a single USB-connected
-Android 12+ phone. The prototype requests 1920 × 1080 at 30 fps.
-`./run --test-rear` and `./run --test-front` each open a silent seven-second
-camera preview and print frame statistics. Neither command saves video.
+1. Connect the unlocked phone by USB and approve USB debugging for your
+   own laptop. Click **Check connection** if prompted.
+2. Select **Rear** or **Front** and a clockwise angle. **Preview** opens
+   a silent camera window. Changing the lens or angle restarts preview.
+   The same rotation is applied to the video file.
+3. Select **Phone** or **Laptop**. **Test mic** captures a few seconds,
+   plays the sample once, and deletes it. A peak close to 0 dBFS can mean
+   clipping. For a fair comparison, speak the same sentence at the same
+   distance each time. Check your speaker volume first.
+4. Choose **Record**. Wait for the live image before speaking. There is no
+   live audio monitoring. The timer includes camera startup. Recording
+   locks the camera, angle and mic until you stop.
+5. **Stop & save** finishes the MP4 in `~/Videos/PhoneCam`. Closing the
+   camera window or quitting PhoneCam also ends the take. Wait for saving
+   to finish before unplugging the phone. **Open folder** shows your takes.
 
-1. Unlock the phone. Enable USB debugging and authorize only your own laptop.
-2. Click **Check connection**. Click the camera name to switch between the
-   main rear and front cameras before starting.
-3. Click **Start preview**. Stop from PhoneCam or close the preview window.
-   Camera errors appear in the starting terminal.
-
-| Key | Action |
+| Key in PhoneCam | Action |
 | --- | --- |
-| Space | Check connection, start or stop |
-| F | Switch cameras while stopped |
-| Q or Escape | Quit and stop any managed preview |
+| Space | Record or stop and save |
+| P | Open or close preview |
+| R | Rotate clockwise by 90° |
+| F | Switch front/rear |
+| T | Test microphone or stop test |
+| Escape | Stop current action or quit if idle |
+| Q | Finish and quit |
 
-If the phone is unauthorized, reconnect the cable while unlocked. Check for
-the **Allow USB debugging?** prompt. Permission to access files is separate.
-If needed, turn USB debugging off and back on. Samsung Auto Blocker can
-restrict USB commands. Do not use untrusted computers for debugging.
-Disable debugging again when finished.
+The requested format is 1080p at 30 fps with H.264 video and AAC audio.
+At 90° or 270° the file is portrait. With separate microphone clocks the
+recorder trims extra audio captured while the camera starts, using the end
+of the take as the sync point. Before an important session, record a clap
+and check playback. Longer takes can drift.
 
-## Scope and build
+Leave several GB free for recording and conversion. If the final MP4 fails
+validation, look for `Recovery-*` in the recordings folder. These folders
+can contain private audio and video. Keep them until you have recovered
+the take, then remove them yourself. A mic test uses temporary files only.
 
-`./build` in the source checkout runs `blood check`, `blood test` and
-`blood build`. It targets Blood 0.0.24, Clang 23, wgpu-native 29.0.1.1,
-and the Wayland, XCB, xkbcommon, FreeType, HarfBuzz and Fontconfig
-development files. The local build stages user-installed toolchain files
-under `/usr/local` inside a temporary Bubblewrap namespace. On a system
-with Clang and wgpu-native installed in the standard system locations
-those local tools are unnecessary.
+## Use on a fresh Omarchy installation
 
-`./bundle` creates a personal test archive from this laptop's build and
-local copies of wgpu-native and scrcpy 5.2 (including ADB). The archive
-requires a compatible Linux desktop and graphics drivers, but no Blood
-compiler. Keep the extracted directory together. It contains no ADB keys,
-OBS profiles or saved credentials. A fresh OS needs its own authorization.
-This is a local test build, not a redistribution package.
+Extract `PhoneCam-standalone-x86_64.tar.gz` into a permanent location.
+Keep the folder together. Run `./add-launcher` inside it once, then open
+**PhoneCam** from your application launcher. `./run` starts it in a terminal.
+`./run --status` checks authorization without starting a camera. The
+launcher replaces the old prototype entry for your account.
+
+The personal archive includes the native Blood executable, wgpu-native,
+scrcpy 5.2 and ADB. It relies on a compatible x86-64 Linux desktop with
+Vulkan, Python 3, FFmpeg with `ffprobe`, `ffplay` and Pulse input,
+`pactl`, and `xdg-open`. The laptop mic uses the built-in ALSA input
+exposed through PipeWire's PulseAudio service. Android 12+ and support for
+the requested camera mode are required. Use one USB phone at a time.
+No authorization keys are bundled. Disable USB debugging when finished.
+
+## Development
+
+`prototype/` contains the Blood UI and process controller. `capture.py`
+is the Python standard-library media worker. It manages camera and audio
+processes, tests the mic, verifies tracks and publishes the MP4. Closing its
+stdin tells it to stop and finalize. The worker normalizes mismatched M56
+camera and audio timestamps without re-encoding video.
+
+`./build` runs the synthetic media and Blood tests and builds with Blood
+0.0.24, Clang 23, wgpu-native 29.0.1.1, and Wayland, XCB, xkbcommon,
+FreeType, HarfBuzz and Fontconfig headers. The local setup uses a private
+Bubblewrap namespace for toolchain files. The synthetic tests need
+FFmpeg with libx264. `./bundle` creates the personal archive from the
+compiled executable and the local scrcpy and wgpu-native installations.

@@ -1,0 +1,108 @@
+namespace phonecam
+
+fn color(rgb: u32) -> ui.Color { ui.Color.from_rgb(rgb, 1.0) }
+
+priv fn button(mut v: ui.View<Msg>, text: str, msg: Msg, chosen: bool, enabled: bool) {
+    let st = v.style(ui.Style {
+        bg: .Some(color(if chosen { 0xd7b9aeu32 } else { 0x2a292du32 }))
+        hover_bg: .Some(color(if chosen { 0xe5cbbfu32 } else if enabled { 0x403d41u32 } else { 0x2a292du32 }))
+        color: .Some(color(if chosen { 0x1a1514u32 } else if enabled { 0xf6f1eeu32 } else { 0x969194u32 }))
+        font: ui.Font.aligned(14.0, ui.FACE_MEDIUM, .Center)
+        pad: ui.Insets.xy(6.0, 8.0), radius: 6.0
+    })
+    v.button_box(text, text, .Fill, .Fixed(36.0), st, if enabled { msg } else { Msg.Ignore })
+}
+
+fn draw(s: State, mut v: ui.View<Msg>) {
+    let root = v.style(ui.Style { bg: .Some(color(0x121214)), pad: ui.Insets.all(24.0) })
+    let heading = v.style(ui.Style { font: ui.Font.sized(24.0, ui.FACE_SEMIBOLD) })
+    let muted = v.style(ui.Style { color: .Some(color(0xbcb6b7)), font: ui.Font.sized(13.0, 0) })
+    let label = v.style(ui.Style { font: ui.Font.sized(15.0, ui.FACE_MEDIUM) })
+    let panel = v.style(ui.Style { bg: .Some(color(0x1d1c1f)), pad: ui.Insets.all(16.0), radius: 10.0 })
+    let ready = s.link == .Ready
+    let active = s.mode == .Record
+    let testing = s.mode == .Test
+    let preview = s.mode == .Preview
+    let edit = editable(s)
+    let status = v.style(ui.Style {
+        color: .Some(color(if active || s.failed { 0xff998fu32 } else { 0xe8dcdbu32 }))
+        font: ui.Font.sized(14.0, ui.FACE_MEDIUM)
+    })
+    let action = v.style(ui.Style {
+        bg: .Some(color(if s.stopping { 0x827a7au32 } else if active { 0xff998fu32 } else { 0xefd0c3u32 }))
+        hover_bg: .Some(color(if active { 0xffb5a9u32 } else { 0xffe1d5u32 }))
+        color: .Some(color(0x241a19)), font: ui.Font.aligned(16.0, ui.FACE_SEMIBOLD, .Center)
+        pad: ui.Insets.xy(12.0, 12.0), radius: 8.0
+    })
+    let main = if testing { Msg.Start(.Test) } else if !ready && !active { Msg.Refresh } else { Msg.Start(.Record) }
+    let row = ui.Box { gap: 8.0, align: .Center }
+    let key = ui.Mods {}
+    v.scroll("scroll", ui.Box { h: .Fill, style: root, gap: 16.0 }) { mut v =>
+        v.key(.Escape, key, if s.mode == .Idle { Msg.Quit } else { Msg.Start(s.mode) })
+        v.key(.Char { ch: 113u32 }, key, .Quit)
+        v.key(.Char { ch: 102u32 }, key, .Lens(!s.front))
+        v.key(.Char { ch: 114u32 }, key, .Rotate((s.rotation + 90) % 360))
+        v.key(.Char { ch: 112u32 }, key, .Start(.Preview))
+        v.key(.Char { ch: 116u32 }, key, .Start(.Test))
+        v.key(.Space, key, main)
+        v.row("top", row) { mut v =>
+            v.text("heading", "PhoneCam", heading)
+            v.space()
+            v.text("quality", "1080p   /   30 fps   /   MP4", muted)
+        }
+        v.text("usb", guidance(s.link), muted)
+        v.col("controls", ui.Box { style: panel, gap: 12.0 }) { mut v =>
+            v.row("lens", row) { mut v =>
+                v.text_box("camera", "Camera", .Fixed(112.0), .Hug, label)
+                button(mut v, "Rear", .Lens(false), !s.front, edit)
+                button(mut v, "Front", .Lens(true), s.front, edit)
+            }
+            v.row("angle", row) { mut v =>
+                v.text_box("rotation", "Rotate", .Fixed(112.0), .Hug, label)
+                for i in 0..4u64 {
+                    let angle = i * 90
+                    button(mut v, "${angle}°", .Rotate(angle), s.rotation == angle, edit)
+                }
+            }
+            ui.kit.divider_h(mut v, "split", .Dark)
+            v.row("input", row) { mut v =>
+                v.text_box("mic", "Microphone", .Fixed(112.0), .Hug, label)
+                button(mut v, "Phone", .Mic(true), s.phone, edit)
+                button(mut v, "Laptop", .Mic(false), !s.phone, edit)
+            }
+            v.row("check", row) { mut v =>
+                v.text("tip", "Speak briefly, then listen back.", muted)
+                v.space()
+                v.row("test", ui.Box { w: .Fixed(120.0) }) { mut v =>
+                    button(mut v, "Test mic", .Start(.Test), false, edit && (ready || !s.phone))
+                }
+            }
+        }
+        v.row("feedback", row) { mut v =>
+            let shape = if s.rotation % 180 == 0 { "Landscape" } else { "Portrait" }
+            let note = if s.notice.is_empty() { "$shape  ·  Camera + mic" } else { s.notice.clone() }
+            v.text("note", note, status)
+            v.space()
+            if s.mode != .Idle { v.text("clock", s.clock, label) }
+        }
+        v.row("actions", row) { mut v =>
+            if !active && !testing {
+                v.row("preview", ui.Box { w: .Fixed(152.0) }) { mut v =>
+                    button(mut v, if preview { "Close preview" } else { "Preview" },
+                           .Start(.Preview), false, ready && edit)
+                }
+            }
+            let text = if s.stopping { "Finishing…" } else if active { "Stop & save" }
+                else if testing { "Stop mic test" } else if !ready { "Check connection" } else { "Record" }
+            v.button_box("record", text, .Fill, .Fixed(48.0), action, main)
+        }
+        v.row("files", row) { mut v =>
+            v.text("path", "~/Videos/PhoneCam", muted)
+            v.space()
+            v.row("open", ui.Box { w: .Fixed(152.0) }) { mut v =>
+                button(mut v, "Open folder", .Folder, false, true)
+            }
+        }
+        v.text("keys", "Space   Record / stop       P   Preview       R   Rotate       F   Flip", muted)
+    }
+}

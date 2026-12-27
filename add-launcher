@@ -9,8 +9,8 @@ esac
 cat > "$apps/phonecam-prototype.desktop" <<EOF
 [Desktop Entry]
 Type=Application
-Name=PhoneCam (Prototype)
-Comment=Preview a USB-connected Android camera
+Name=PhoneCam
+Comment=Record an Android camera with phone or laptop audio
 Exec="$PWD/run"
 Icon=camera-video
 Terminal=false

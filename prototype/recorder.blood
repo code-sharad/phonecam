@@ -1,0 +1,192 @@
+namespace phonecam
+
+@derive(Copy, Eq) enum Mode { Idle, Preview, Record, Test }
+@derive(Copy, Eq) enum Msg {
+    Refresh, Lens(bool), Rotate(u64), Mic(bool), Start(Mode), Tick, Folder, Quit, Ignore
+}
+struct State {
+    link: Link
+    front: bool = false
+    rotation: u64 = 0
+    phone: bool = true
+    mode: Mode = .Idle
+    next: Mode = .Idle
+    stopping: bool = false
+    notice: str = ""
+    clock: str = "00:00"
+    failed: bool = false
+}
+
+fn editable(s: State) -> bool {
+    !s.stopping && (s.mode == .Idle || s.mode == .Preview)
+}
+
+fn finish(move child: std.sys.IoChild) needs { std.sys.Process } {
+    // Sending EOF lets the worker stop both inputs and finalize the MP4.
+    try { let _ = child.close()? } catch { std.sys.IoError { .. } => return }
+}
+
+fn put(mut child: Option<std.sys.IoChild>, move c: std.sys.IoChild) needs { std.sys.Process } {
+    let old = std.mem.replace(mut child, .Some(move c))
+    if move old is .Some(prev) { finish(move prev) }
+}
+
+fn start(mut s: State, mode: Mode, mut cmds: ui.Cmds<Msg>, mut child: Option<std.sys.IoChild>) needs { std.sys.Process } {
+    s.notice = ""
+    s.failed = false
+    s.clock = "00:00"
+    if mode != .Test || s.phone {
+        s.link = detect()
+        if s.link != .Ready { return }
+    }
+    let cmd = std.sys.command("python3")
+    std.sys.arg(mut cmd, "capture.py")
+    std.sys.arg(mut cmd, match mode { .Preview => "preview", .Record => "record", .Test => "test", .Idle => "idle" })
+    std.sys.arg(mut cmd, if s.front { "front" } else { "back" })
+    std.sys.arg(mut cmd, "${s.rotation}")
+    std.sys.arg(mut cmd, if s.phone { "phone" } else { "laptop" })
+    try {
+        let c = std.sys.spawn_io(cmd, std.sys.SpawnOptions {
+            stdin: .Pipe, stdout: .Capture, stderr: .Inherit, own_group: true, reset_sigpipe: true
+        })?
+        put(mut child, move c)
+        s.mode = mode
+        s.notice = "Starting…"
+        cmds.after(std.time.millis(100), .Tick)
+    } catch {
+        std.sys.IoError { .. } => { s.failed = true; s.notice = "Cannot start the Python capture worker." }
+    }
+}
+
+fn two(n: u64) -> str { if n < 10 { "0$n" } else { "$n" } }
+
+fn receive(mut s: State, text: str) {
+    for line in text.lines() {
+        let parts = line.split(" ")
+        if parts.is_empty() { continue }
+        let name = parts[0]
+        if name == "saving" { s.notice = "Saving MP4…"; s.stopping = true; continue }
+        if parts.len() < 2 { continue }
+        if name == "error" || name == "saved" || name == "partial" || name == "tested" {
+            s.failed = name == "error" || name == "partial"
+            let detail = line[name.len()+1..line.len()].clone()
+            s.notice = if name == "saved" { "Saved  $detail" }
+                else if name == "partial" { "Interrupted  $detail" }
+                else { detail.clone() }
+        } else if !s.stopping {
+            let sec = try { std.num.parse_u64(parts[1])? } catch {
+                std.Malformed { .. } => 0u64
+                std.Overflow { .. } => 0u64
+            }
+            s.clock = "${two(sec / 60)}:${two(sec % 60)}"
+            s.notice = if name == "testing" { "Speak now…" }
+                else if name == "playing" { "Playing your sample…" }
+                else if name == "record" { if s.phone { "Recording  ·  Phone mic" } else { "Recording  ·  Laptop mic" } }
+                else { "Silent preview" }
+        }
+    }
+}
+
+fn tick(mut s: State, mut cmds: ui.Cmds<Msg>, mut child: Option<std.sys.IoChild>) needs { std.sys.Process } {
+    let old = std.mem.replace(mut child, .None)
+    if move old is .Some(c) {
+        let bytes = std.bytes.Bytes.new()
+        try {
+            let _ = c.read_stdout_within(mut bytes, 0u64)?
+            if bytes.len() > 0 { receive(mut s, bytes.to_str()?) }
+        } catch {
+            std.sys.IoError { kind, .. } => {
+                if kind != .TimedOut && kind != .WouldBlock { s.notice = "Waiting for capture status…" }
+            }
+            std.Malformed { .. } => s.notice = "Unreadable capture status."
+        }
+        let done = try { c.try_wait()? } catch { std.sys.IoError { .. } => .Some(.Unknown) }
+        if done.is_none() {
+            put(mut child, move c)
+            cmds.after(std.time.millis(150), .Tick)
+            return
+        }
+        let ok = try {
+            let out = c.close()?
+            receive(mut s, out.stdout)
+            out.status == (std.sys.Exit.Code { code: 0u8 })
+        } catch { std.sys.IoError { .. } => false }
+        if !ok && !s.failed {
+            s.failed = true
+            s.notice = "Capture failed. Check USB and microphone access."
+        }
+        if !s.failed && (s.mode == .Preview || (s.mode == .Test && s.stopping)) { s.notice = "" }
+        s.mode = .Idle
+        s.stopping = false
+        let next = s.next
+        s.next = .Idle
+        if next != .Idle { start(mut s, next, mut cmds, mut child) }
+        else if !ok { s.link = detect() }
+    }
+}
+
+fn stop(mut s: State, next: Mode, mut child: Option<std.sys.IoChild>) needs { std.sys.Process } {
+    let old = std.mem.replace(mut child, .None)
+    if move old is .Some(c) {
+        s.stopping = true
+        s.next = next
+        s.notice = if s.mode == .Record { "Saving MP4…" } else { "Stopping…" }
+        c.close_stdin()
+        put(mut child, move c)
+    }
+}
+
+fn update(mut s: State, msg: Msg, mut cmds: ui.Cmds<Msg>, mut child: Option<std.sys.IoChild>) needs { std.sys.Process } {
+    match msg {
+        .Ignore => {}
+        .Quit => cmds.quit()
+        .Tick => tick(mut s, mut cmds, mut child)
+        .Folder => {
+            let cmd = std.sys.command("python3")
+            std.sys.arg(mut cmd, "capture.py")
+            std.sys.arg(mut cmd, "folder")
+            try {
+                let c = std.sys.spawn_io(cmd, std.sys.SpawnOptions {
+                    stdin: .Null, stdout: .Null, stderr: .Inherit, own_group: true,
+                    detached: true, reset_sigpipe: true
+                })?
+                match c.detach() {
+                    .Ok { .. } => {}
+                    .Err { error: std.sys.IoDetachError { child: handle, .. } } => {
+                        handle.abort()
+                        s.notice = "Could not open ~/Videos/PhoneCam."
+                    }
+                }
+            } catch { std.sys.IoError { .. } => s.notice = "Could not open ~/Videos/PhoneCam." }
+        }
+        .Refresh => { if s.mode == .Idle { s.link = detect(); s.notice = ""; s.failed = false } }
+        .Lens(front) => {
+            if editable(s) && s.front != front {
+                s.front = front
+                if s.mode == .Preview { stop(mut s, .Preview, mut child) }
+            }
+        }
+        .Rotate(deg) => {
+            if editable(s) && s.rotation != deg {
+                s.rotation = deg
+                if s.mode == .Preview { stop(mut s, .Preview, mut child) }
+            }
+        }
+        .Mic(phone) => { if editable(s) { s.phone = phone; s.notice = ""; s.failed = false } }
+        .Start(mode) => {
+            if s.stopping { return }
+            if s.mode == .Idle { start(mut s, mode, mut cmds, mut child) }
+            else if s.mode == mode { stop(mut s, .Idle, mut child) }
+            else if s.mode == .Preview { stop(mut s, mode, mut child) }
+        }
+    }
+}
+
+test "session updates retain save result and timer" {
+    let s = State { link: .Ready }
+    receive(mut s, "record 71\n")
+    assert s.clock == "01:11"
+    receive(mut s, "saving\nsaved PhoneCam-a.mp4\n")
+    assert s.notice == "Saved  PhoneCam-a.mp4"
+    assert !editable(s)
+}

@@ -1,0 +1,194 @@
+namespace phonecam
+
+@derive(Copy, Eq) enum Link { Missing, Locked, Offline, Multiple, Ready, Error }
+@derive(Copy, Eq) enum Msg { Refresh, Flip, Preview, Check(u64), Quit }
+struct State {
+    link: Link
+    front: bool = false
+    running: bool = false
+    session: u64 = 0
+    error: str = ""
+}
+
+fn parse(list: str) -> Link {
+    let status = Link.Missing
+    for line in list.lines() {
+        if !line.contains(" usb:") { continue }
+        if status != .Missing { return .Multiple }
+        status = if line.contains(" unauthorized ") { .Locked }
+            else if line.contains(" device ") { .Ready }
+            else { .Offline }
+    }
+    status
+}
+
+fn detect() -> Link needs { std.sys.Process } {
+    let cmd = std.sys.command("adb")
+    std.sys.arg(mut cmd, "devices")
+    std.sys.arg(mut cmd, "-l")
+    cmd.timeout_ns = 2_000_000_000u64
+    try {
+        let result = std.sys.Process.run(cmd)?
+        parse(result.stdout)
+    } catch {
+        std.sys.IoError { .. } => .Error
+        std.sys.Nonzero { .. } => .Error
+    }
+}
+
+fn guidance(link: Link) -> str {
+    match link {
+        .Missing => "Connect your phone using a USB data cable."
+        .Locked => "Unlock your phone and allow USB debugging."
+        .Offline => "Reconnect the phone and check USB permissions."
+        .Multiple => "Leave just one Android phone connected by USB."
+        .Ready => "USB debugging authorized."
+        .Error => "Could not run adb. Check Android platform tools."
+    }
+}
+
+priv fn preview(front: bool, timed: bool) -> std.sys.IoChild needs { std.sys.Process } fails { std.sys.IoError } {
+    let cmd = std.sys.command("scrcpy")
+    std.sys.arg(mut cmd, "--select-usb")
+    std.sys.arg(mut cmd, "--video-source=camera")
+    std.sys.arg(mut cmd, if front { "--camera-facing=front" } else { "--camera-facing=back" })
+    std.sys.arg(mut cmd, "--camera-size=1920x1080")
+    std.sys.arg(mut cmd, "--camera-fps=30")
+    std.sys.arg(mut cmd, "--no-audio")
+    std.sys.arg(mut cmd, "--window-title=PhoneCam Preview")
+    if timed {
+        std.sys.arg(mut cmd, "--time-limit=7")
+        std.sys.arg(mut cmd, "--print-fps")
+    }
+    std.sys.spawn_io(cmd, std.sys.SpawnOptions {
+        stdin: .Null, stdout: .Inherit, stderr: .Inherit, own_group: true, reset_sigpipe: true
+    })?
+}
+
+fn set_child(mut child: Option<std.sys.IoChild>, move next: Option<std.sys.IoChild>) needs { std.sys.Process } {
+    let old = std.mem.replace(mut child, move next)
+    if move old is .Some(c) { c.abort() }
+}
+
+fn update(mut s: State, msg: Msg, mut cmds: ui.Cmds<Msg>, mut child: Option<std.sys.IoChild>) needs { std.sys.Process } {
+    match msg {
+        .Refresh => { s.link = detect(); s.error = "" }
+        .Flip => { if !s.running { s.front = !s.front } }
+        .Quit => cmds.quit()
+        .Preview => {
+            s.error = ""
+            if s.running {
+                set_child(mut child, .None)
+                s.running = false
+            } else {
+                s.link = detect()
+                if s.link != .Ready { return }
+                try {
+                    set_child(mut child, .Some(preview(s.front, false)?))
+                    s.running = true
+                    s.session += 1
+                    cmds.after(std.time.millis(500), .Check(s.session))
+                } catch {
+                    std.sys.IoError { .. } => s.error = "Cannot start scrcpy. Check the installation."
+                }
+            }
+        }
+        .Check(session) => {
+            if session != s.session { return }
+            let old = std.mem.replace(mut child, .None)
+            if move old is .Some(c) {
+                let done = try { c.try_wait()? } catch { std.sys.IoError { .. } => .Some(.Unknown) }
+                if done is .Some(exit) {
+                    c.abort()
+                    s.running = false
+                    s.link = detect()
+                    if exit != (std.sys.Exit.Code { code: 0u8 }) {
+                        s.error = "Preview stopped. Check the terminal for details."
+                    }
+                } else {
+                    set_child(mut child, .Some(move c))
+                    cmds.after(std.time.millis(500), .Check(s.session))
+                }
+            }
+        }
+    }
+}
+
+fn draw(s: State, mut v: ui.View<Msg>) {
+    let t = ui.Theme.dark()
+    let root = v.style(ui.Style { bg: .Some(t.bg), pad: ui.Insets.all(26.0) })
+    let heading = v.style(ui.Style { font: ui.Font.sized(24.0, ui.FACE_SEMIBOLD) })
+    let muted = v.style(ui.Style { color: .Some(t.muted), font: ui.Font.sized(14.0, 0) })
+    let label = v.style(ui.Style { font: ui.Font.sized(16.0, ui.FACE_SEMIBOLD) })
+    let panel = v.style(ui.Style { bg: .Some(t.surface), pad: ui.Insets.all(18.0) })
+    let action = v.style(ui.Style {
+        bg: .Some(ui.Color.srgb(205, 177, 167, 1.0))
+        hover_bg: .Some(ui.Color.srgb(227, 200, 190, 1.0))
+        color: .Some(t.bg), font: ui.Font.aligned(15.0, ui.FACE_SEMIBOLD, .Center)
+        pad: ui.Insets.xy(16.0, 10.0)
+    })
+    let ready = s.link == .Ready
+    v.col("body", ui.Box { h: .Fill, style: root, gap: 18.0 }) { mut v =>
+        v.key(.Escape, ui.Mods {}, .Quit)
+        v.key(.Char { ch: 113u32 }, ui.Mods {}, .Quit)
+        v.key(.Char { ch: 102u32 }, ui.Mods {}, .Flip)
+        v.key(.Space, ui.Mods {}, if ready || s.running { Msg.Preview } else { Msg.Refresh })
+        v.row("top", ui.Box { align: .Center }) { mut v =>
+            v.text("heading", "PhoneCam", heading)
+            v.space()
+            v.text("mode", "USB  /  Preview", muted)
+        }
+        v.col("phone", ui.Box { style: panel, gap: 12.0 }) { mut v =>
+            v.text("connection", guidance(s.link), label)
+            ui.kit.divider_h(mut v, "divider", .Dark)
+            v.row("camera", ui.Box { align: .Center }) { mut v =>
+                v.text("format", "1080p   /   30 fps   /   Video only", muted)
+                v.space()
+                if !s.running {
+                    v.button("flip", if s.front { "Front camera  /  F" } else { "Rear camera  /  F" }, .Flip)
+                } else {
+                    v.text("lens", if s.front { "Front camera" } else { "Rear camera" }, label)
+                }
+            }
+        }
+        if !s.error.is_empty() { v.text("error", s.error, label) }
+        let text = if s.running { "Stop preview" } else if ready { "Start preview" } else { "Check connection" }
+        v.button_box("action", text, .Fill, .Fixed(42.0), action, if s.running || ready { Msg.Preview } else { Msg.Refresh })
+        v.text("hint", "Preview opens in a separate window. No video is saved.", muted)
+        v.text("keys", "Space   Main action        F   Switch camera        Q   Quit", muted)
+    }
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, ui.WindowHost } {
+        let link = detect()
+        if std.sys.Env.arg(0) is .Some(arg) {
+            if arg == "--status" || link != .Ready {
+                std.sys.Stdio.eprintln(guidance(link))
+                return if link == .Ready { 0u8 } else { 1u8 }
+            }
+            if arg == "--test-front" || arg == "--test-rear" {
+                return try {
+                    let process = preview(arg == "--test-front", true)?
+                    let exit = process.wait()?
+                    if exit == (std.sys.Exit.Code { code: 0u8 }) { 0u8 } else { 1u8 }
+                } catch {
+                    std.sys.IoError { .. } => { std.sys.Stdio.eprintln("Cannot run scrcpy."); 1u8 }
+                }
+            }
+            std.sys.Stdio.eprintln("Usage: phonecam [--status | --test-rear | --test-front]")
+            return 2u8
+        }
+        let child: Option<std.sys.IoChild> = .None
+        defer { if move child is .Some(c) { c.abort() } }
+        ui.app.run("PhoneCam", 506.0, 370.0, State { link }, draw,
+            |mut s, move msg, mut cmds| { update(mut s, msg, mut cmds, mut child) })
+    }
+}
+
+test "USB only, one authorized phone required" {
+    assert parse("emulator-5554 device product:sdk") == .Missing
+    assert parse("phone    unauthorized usb:3-4 transport_id:1") == .Locked
+    assert parse("phone    device usb:3-4 model:SM_M566B") == .Ready
+    assert parse("a device usb:1\nb device usb:2") == .Multiple
+}

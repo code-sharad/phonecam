@@ -1,0 +1,13 @@
+#!/usr/bin/env bash
+set -euo pipefail
+cd "$(dirname "$0")"
+mkdir -p dist
+stage=$(mktemp -d "$PWD/dist/stage.XXXXXXXX")
+trap 'rm -rf "$stage"' EXIT
+app="$stage/PhoneCam"
+mkdir -p "$app"/{lib,prototype,tools}
+cp run add-launcher README.md "$app/"
+cp prototype/phonecam "$app/prototype/"
+cp "$HOME/.local/blood/wgpu/lib/libwgpu_native.so" "$app/lib/"
+cp -a "$HOME/.local/opt/scrcpy-linux-x86_64-v5.2/." "$app/tools/"
+tar -czf dist/PhoneCam-prototype-x86_64.tar.gz -C "$stage" PhoneCam

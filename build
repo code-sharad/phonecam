@@ -1,0 +1,21 @@
+#!/usr/bin/env bash
+set -eu
+cd "$(dirname "$0")"
+root="$HOME/.local/blood"
+export PATH="$root/0.0.24:$PATH"
+# Blood expects native headers under system prefixes. Stage the local tools
+# read-only in a private build environment, without modifying /usr.
+if [[ -d $root/clang23 && ! -e /usr/local/include/webgpu/wgpu.h ]]; then
+    exec bwrap --die-with-parent --ro-bind / / --dev /dev --proc /proc --tmpfs /tmp \
+        --bind "$PWD/prototype" "$PWD/prototype" --bind "$HOME/.cache/blood" "$HOME/.cache/blood" \
+        --ro-bind "$root/clang23/usr/bin" /usr/local/bin \
+        --ro-bind "$root/wgpu/include" /usr/local/include \
+        --ro-bind "$root/wgpu/lib" /usr/local/lib \
+        --setenv PATH "/usr/local/bin:$PATH" \
+        --setenv LD_LIBRARY_PATH "$root/clang23/usr/lib:/usr/local/lib" \
+        --setenv BLOOD_CC "$PWD/wgpu-cc" "$PWD/build"
+fi
+cd prototype
+blood check
+blood test
+blood build -o phonecam

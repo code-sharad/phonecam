@@ -23,12 +23,31 @@ PhoneCam is structured as a monorepo with two apps sharing one wire protocol:
 - **Virtual webcam:** Optional `/dev/video2` output via `v4l2loopback` for Meet / Zoom.
 - **Privacy & offline-first:** Local network only, no telemetry, no screen or system-audio capture. Pairing tokens and codes live in memory only.
 
+## Quick Install (Linux x86-64)
+
+One command installs all required runtime dependencies, configures the
+`v4l2loopback` virtual webcam for Google Meet / Zoom, verifies the release
+checksum, and adds **PhoneCam** to your application launcher:
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/code-sharad/phonecam/main/install.sh | bash
+```
+
+Prefer to inspect or download manually? Grab the latest archive and
+`SHA256SUMS.txt` from [GitHub Releases](https://github.com/code-sharad/phonecam/releases/latest).
+To uninstall later:
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/code-sharad/phonecam/main/install.sh | bash -s -- --uninstall
+```
+
 ## Quick Start
 
-1. **Install the Companion APK** on an Android 12+ phone (build it with [android/README.md](android/README.md) or grab a release APK).
-2. **Run PhoneCam on Linux** (extract a release tarball and run `./add-launcher` or `./run`, or build from source using [docs/setup-linux.md](docs/setup-linux.md) and [desktop/README.md](desktop/README.md)).
+1. **Install the Companion APK** on an Android 12+ phone from [GitHub Releases](https://github.com/code-sharad/phonecam/releases/latest) (or run `adb install -r ~/.local/opt/phonecam/android/phonecam-companion-debug.apk` over USB, or build from [android/README.md](android/README.md)).
+2. **Launch PhoneCam** from your application menu (or run `phonecam`).
 3. **Pair once:** Open **PhoneCam Companion** on the phone → **Start listening** → **Pair laptop**. On the desktop, click **Connect** → **Companion** → **Show QR code** and scan it with the phone.
 4. **Preview & Record:** Choose rear/front camera, rotation, resolution (`720p`/`1080p`), bitrate (`4`–`24` Mbps), and microphone (`Phone` or `Laptop`), then hit **Record** (`Space`). Takes are saved to `~/Videos/PhoneCam`.
+5. **Google Meet / Zoom (virtual webcam):** Set **Webcam** to **Meet / Zoom**, keep **Rotate** at **0°**, start **Preview**, reload the browser tab, and pick **PhoneCam** (video only; choose your microphone separately).
 
 ## Development
 

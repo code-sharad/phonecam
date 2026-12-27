@@ -19,7 +19,7 @@ if git grep -nE '(BEGIN [A-Z ]*PRIVATE KEY|gho_[A-Za-z0-9]{20,}|ghp_[A-Za-z0-9]{
 fi
 
 echo "==> Checking executable bits on scripts..."
-for script in desktop/build desktop/bundle desktop/run desktop/add-launcher desktop/wgpu-cc desktop/native/build-client android/gradlew scripts/check-repo.sh; do
+for script in install.sh desktop/build desktop/bundle desktop/run desktop/add-launcher desktop/wgpu-cc desktop/native/build-client android/gradlew scripts/check-repo.sh; do
     if [[ -e "$script" && ! -x "$script" ]]; then
         echo "ERROR: $script is not executable." >&2
         fail=1

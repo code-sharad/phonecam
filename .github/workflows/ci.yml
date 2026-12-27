@@ -24,18 +24,23 @@ jobs:
 
   python:
     name: Python Workers
+    needs: go-webrtc
     runs-on: ubuntu-latest
-    defaults:
-      run:
-        working-directory: desktop
     steps:
       - uses: actions/checkout@v4
-      - name: Install FFmpeg
-        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends ffmpeg
+      - name: Install FFmpeg and qrencode
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends ffmpeg qrencode
       - uses: actions/setup-python@v5
         with:
           python-version: "3.13"
+      - uses: actions/download-artifact@v4
+        with:
+          name: phonecam-webrtc-linux-x86_64
+          path: desktop/native
+      - name: Mark WebRTC helper executable
+        run: chmod +x desktop/native/phonecam-webrtc
       - name: Run unit tests
+        working-directory: desktop
         run: python3 -B -m unittest -v test_capture test_companion
 
   go-webrtc:
@@ -54,6 +59,11 @@ jobs:
         run: go test -v -race ./...
       - name: Build helper
         run: go build -trimpath -ldflags="-s -w" -o ../phonecam-webrtc .
+      - uses: actions/upload-artifact@v4
+        with:
+          name: phonecam-webrtc-linux-x86_64
+          path: desktop/native/phonecam-webrtc
+          retention-days: 1
 
   native-client:
     name: Native scrcpy Client
@@ -89,7 +99,7 @@ jobs:
         run: |
           mkdir -p "$HOME/.local/blood/$BLOOD_VERSION" /tmp/wgpu
           curl -fsSL "https://github.com/anomalyco/blood/releases/download/v${BLOOD_VERSION}/blood-${BLOOD_VERSION}-linux-x86_64.tar.gz" \
-            | tar -xz -C "$HOME/.local/blood/$BLOOD_VERSION" --strip-components=1
+            | tar -xz -C "$HOME/.local/blood/$BLOOD_VERSION"
           curl -fsSL "https://github.com/gfx-rs/wgpu-native/releases/download/${WGPU_VERSION}/wgpu-linux-x86_64-release.zip" \
             -o /tmp/wgpu.zip
           unzip -q /tmp/wgpu.zip -d /tmp/wgpu

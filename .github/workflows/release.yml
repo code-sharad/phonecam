@@ -95,7 +95,7 @@ jobs:
         run: |
           mkdir -p "$HOME/.local/blood/$BLOOD_VERSION" "$HOME/.local/blood/wgpu" "$HOME/.local/opt" /tmp/wgpu
           curl -fsSL "https://github.com/anomalyco/blood/releases/download/v${BLOOD_VERSION}/blood-${BLOOD_VERSION}-linux-x86_64.tar.gz" \
-            | tar -xz -C "$HOME/.local/blood/$BLOOD_VERSION" --strip-components=1
+            | tar -xz -C "$HOME/.local/blood/$BLOOD_VERSION"
           curl -fsSL "https://github.com/gfx-rs/wgpu-native/releases/download/${WGPU_VERSION}/wgpu-linux-x86_64-release.zip" \
             -o /tmp/wgpu.zip
           unzip -q /tmp/wgpu.zip -d /tmp/wgpu

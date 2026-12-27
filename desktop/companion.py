@@ -1,0 +1,3131 @@
+"""PhoneCam Linux Companion worker for direct mTLS streaming and pairing.
+
+Implements docs/companion-protocol.md v1 using the Python standard library
+plus system CLI tools (openssl, ip, avahi-browse, qrencode, ffmpeg, ffprobe,
+ffplay, parec, pacat, pactl).
+"""
+
+import hashlib
+import hmac
+import json
+import math
+import os
+from pathlib import Path
+import queue
+import re
+import secrets
+import select
+import shutil
+import signal
+import socket
+import ssl
+import struct
+import subprocess as sp
+import sys
+import tempfile
+import threading
+import time
+
+DEFAULT_PORT = 42100
+FRAME_HEADER = struct.Struct(">BIQ")
+MAX_PAYLOAD = 8 * 1024 * 1024
+
+MSG_CTRL = 1
+MSG_VIDEO = 2
+MSG_AUDIO = 3
+MSG_HEARTBEAT = 4
+VALID_MSG_TYPES = frozenset((MSG_CTRL, MSG_VIDEO, MSG_AUDIO, MSG_HEARTBEAT))
+
+HEARTBEAT_INTERVAL = 2.0
+STALL_TIMEOUT = 12.0
+PAIR_WINDOW_SECONDS = 60
+
+SHAPES = {"720": (1280, 720), "1080": (1920, 1080)}
+VALID_MODES = ("preview", "record", "test")
+VALID_LENSES = ("front", "back")
+VALID_ROTATIONS = ("0", "90", "180", "270")
+VALID_MICS = ("phone", "laptop")
+VALID_BITRATES = ("4", "8", "12", "16", "24")
+VALID_VIEWS = ("embedded", "separate")
+VALID_MONITORS = ("off", "meter", "listen")
+
+_HEX64_RE = re.compile(r"^[0-9a-f]{64}$")
+_HEX32_RE = re.compile(r"^[0-9a-f]{32}$")
+_CODE6_RE = re.compile(r"^[0-9]{6}$")
+_DEVICE_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$")
+_HOST_LABEL = r"[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?"
+_HOST_RE = re.compile(rf"^{_HOST_LABEL}(?:\.{_HOST_LABEL})*$")
+_ENDPOINT_RE = re.compile(rf"^({_HOST_LABEL}(?:\.{_HOST_LABEL})*):([0-9]{{1,5}})$")
+_GATEWAY_RE = re.compile(r"^default\s+via\s+(\S+)", re.MULTILINE)
+_AVAHI_ESC_RE = re.compile(r"\\([0-9]{3}|\\)")
+
+_UNSET = object()
+
+_SAFE_ERROR_MESSAGES = {
+    "unpaired": "Laptop is not paired.",
+    "bad_token": "Pairing rejected. Check the QR code and try again.",
+    "bad_code": "Pairing rejected. Check the 6-digit code and try again.",
+    "expired": "Pairing window expired.",
+    "busy": "Phone camera is already in use.",
+    "camera_unavailable": "Phone camera unavailable. Check camera permission.",
+    "mic_unavailable": "Phone microphone unavailable. Check microphone permission.",
+    "invalid_request": "Phone rejected the request.",
+}
+
+
+class CompanionError(Exception):
+    """Expected operational or protocol error safe to show to the user."""
+
+
+def _clean_text(value, fallback="", max_len=128):
+    if not isinstance(value, str):
+        return fallback
+    cleaned = "".join(ch for ch in value if ch.isprintable()).strip()
+    if not cleaned:
+        return fallback
+    return cleaned[:max_len]
+
+
+def _default_report(message):
+    try:
+        print(message, flush=True)
+    except BrokenPipeError:
+        os.dup2(os.open(os.devnull, os.O_WRONLY), 1)
+
+
+def _safe_peer_error(reply, secrets_to_scrub=()):
+    code = reply.get("code")
+    if isinstance(code, str) and code in _SAFE_ERROR_MESSAGES:
+        return _SAFE_ERROR_MESSAGES[code]
+    if secrets_to_scrub:
+        return "Phone rejected the pairing request."
+    msg = _clean_text(reply.get("message"), "Phone reported an error.", max_len=200)
+    return msg
+
+
+def _chmod_safe(path, mode):
+    os.chmod(path, mode)
+
+
+def _ensure_dir(path, mode=0o700):
+    path = Path(path)
+    path.mkdir(parents=True, exist_ok=True, mode=mode)
+    _chmod_safe(path, mode)
+    return path
+
+
+def _write_private_file(path, data):
+    path = Path(path)
+    _ensure_dir(path.parent, 0o700)
+    fd, tmp_name = tempfile.mkstemp(prefix=f".{path.name}.", dir=path.parent)
+    tmp_path = Path(tmp_name)
+    try:
+        _chmod_safe(tmp_path, 0o600)
+        with os.fdopen(fd, "wb") as handle:
+            handle.write(data)
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.replace(tmp_path, path)
+        _chmod_safe(path, 0o600)
+    except BaseException:
+        try:
+            tmp_path.unlink(missing_ok=True)
+        except OSError:
+            pass
+        raise
+
+
+def _publish_atomic(session_dir, name, data):
+    if not session_dir:
+        return False
+    base = Path(session_dir)
+    target = base / name
+    staging = base / f"{name}.tmp"
+    try:
+        with staging.open("wb") as handle:
+            handle.write(data)
+        os.replace(staging, target)
+        return True
+    except OSError:
+        try:
+            staging.unlink(missing_ok=True)
+        except OSError:
+            pass
+        return False
+
+
+def _level_db(peak):
+    return max(-60, min(0, round(20 * math.log10(max(1, peak) / 32768))))
+
+
+# ---------------------------------------------------------------------------
+# Validation helpers
+# ---------------------------------------------------------------------------
+
+def valid_sha256(value):
+    return isinstance(value, str) and bool(_HEX64_RE.fullmatch(value))
+
+
+def valid_device_id(value):
+    return isinstance(value, str) and bool(_DEVICE_ID_RE.fullmatch(value))
+
+
+def valid_port(port):
+    return isinstance(port, int) and not isinstance(port, bool) and 1 <= port <= 65535
+
+
+def valid_ipv4(ip):
+    if not isinstance(ip, str) or not ip or len(ip) > 15:
+        return False
+    parts = ip.split(".")
+    if len(parts) != 4:
+        return False
+    for part in parts:
+        if not part or not part.isdigit():
+            return False
+        if len(part) > 1 and part.startswith("0"):
+            return False
+        if int(part) > 255:
+            return False
+    return True
+
+
+def valid_host(host):
+    if not isinstance(host, str) or not host or len(host) > 253:
+        return False
+    if not _HOST_RE.fullmatch(host):
+        return False
+    if all(ch.isdigit() or ch == "." for ch in host):
+        return valid_ipv4(host)
+    return True
+
+
+def valid_endpoint(endpoint):
+    if not isinstance(endpoint, str) or not endpoint or len(endpoint) > 300:
+        return False
+    match = _ENDPOINT_RE.fullmatch(endpoint)
+    if not match:
+        return False
+    host, port_text = match.groups()
+    if len(port_text) > 1 and port_text.startswith("0"):
+        return False
+    return valid_host(host) and 1 <= int(port_text) <= 65535
+
+
+def parse_endpoint(endpoint, default_port=DEFAULT_PORT):
+    """Parse 'host:port' or bare 'host'/'ip' strictly into (host, port)."""
+    if not isinstance(endpoint, str):
+        raise CompanionError("Invalid phone address.")
+    text = endpoint.strip()
+    if not text:
+        raise CompanionError("Invalid phone address.")
+    if ":" in text:
+        if not valid_endpoint(text):
+            raise CompanionError("Invalid phone address.")
+        host, port_text = text.rsplit(":", 1)
+        return host, int(port_text)
+    if not valid_host(text) or not valid_port(default_port):
+        raise CompanionError("Invalid phone address.")
+    return text, default_port
+
+
+def cert_sha256_der(der_bytes):
+    if not isinstance(der_bytes, (bytes, bytearray, memoryview)) or len(der_bytes) == 0:
+        raise CompanionError("Invalid certificate data.")
+    return hashlib.sha256(der_bytes).hexdigest()
+
+
+def cert_sha256_pem(cert_pem):
+    if not isinstance(cert_pem, str) or "BEGIN CERTIFICATE" not in cert_pem:
+        raise CompanionError("Invalid PEM certificate.")
+    try:
+        der = ssl.PEM_cert_to_DER_cert(cert_pem)
+    except (ValueError, TypeError) as exc:
+        raise CompanionError("Invalid PEM certificate.") from exc
+    return cert_sha256_der(der)
+
+
+def default_laptop_name():
+    return _clean_text(socket.gethostname(), "phonecam-laptop", max_len=64)
+
+
+# ---------------------------------------------------------------------------
+# State & TLS identity
+# ---------------------------------------------------------------------------
+
+def state_dir():
+    xdg = os.environ.get("XDG_STATE_HOME", "")
+    if xdg and os.path.isabs(xdg):
+        base = Path(xdg)
+    else:
+        base = Path.home() / ".local" / "state"
+    return base / "phonecam" / "tls"
+
+
+def ensure_identity(tls_dir=None):
+    """Ensure the laptop's ECDSA P-256 identity exists with strict modes.
+
+    Returns (cert_path, key_path, sha256_hex).
+    """
+    target = _ensure_dir(tls_dir if tls_dir is not None else state_dir(), 0o700)
+    cert_path = target / "laptop.crt"
+    key_path = target / "laptop.key"
+
+    if cert_path.is_file() and key_path.is_file():
+        if cert_path.stat().st_size > 0 and key_path.stat().st_size > 0:
+            _chmod_safe(cert_path, 0o600)
+            _chmod_safe(key_path, 0o600)
+            fp = cert_sha256_pem(cert_path.read_text(encoding="ascii"))
+            return cert_path, key_path, fp
+
+    if not shutil.which("openssl"):
+        raise CompanionError("Install openssl before pairing.")
+
+    with tempfile.TemporaryDirectory(prefix=".gen-", dir=target) as work:
+        _chmod_safe(work, 0o700)
+        tmp_key = Path(work) / "laptop.key"
+        tmp_cert = Path(work) / "laptop.crt"
+        cmd = [
+            "openssl", "req", "-x509",
+            "-newkey", "ec",
+            "-pkeyopt", "ec_paramgen_curve:P-256",
+            "-nodes",
+            "-keyout", str(tmp_key),
+            "-out", str(tmp_cert),
+            "-days", "3650",
+            "-subj", "/CN=phonecam-laptop",
+        ]
+        try:
+            sp.run(cmd, check=True, stdin=sp.DEVNULL, capture_output=True,
+                   text=True, timeout=20)
+        except (OSError, sp.SubprocessError) as exc:
+            raise CompanionError("Failed to generate TLS identity.") from exc
+        _chmod_safe(tmp_key, 0o600)
+        _chmod_safe(tmp_cert, 0o600)
+        fp = cert_sha256_pem(tmp_cert.read_text(encoding="ascii"))
+        os.replace(tmp_key, key_path)
+        os.replace(tmp_cert, cert_path)
+        _chmod_safe(key_path, 0o600)
+        _chmod_safe(cert_path, 0o600)
+    return cert_path, key_path, fp
+
+
+class PairedStore:
+    """Atomic 0o600 JSON store of pinned paired phone records."""
+
+    def __init__(self, tls_dir=None):
+        self.tls_dir = Path(tls_dir) if tls_dir is not None else state_dir()
+        self.path = self.tls_dir / "paired.json"
+        self._lock = threading.RLock()
+        self._records = {}
+        self.load()
+
+    def _validate_record(self, key, rec):
+        if not valid_device_id(key) or not isinstance(rec, dict):
+            raise CompanionError("Invalid paired device store.")
+        device_id = rec.get("device_id")
+        sha256 = rec.get("sha256")
+        cert_pem = rec.get("cert_pem")
+        port = rec.get("port", DEFAULT_PORT)
+        last_ips = rec.get("last_ips", [])
+        if device_id != key or not valid_sha256(sha256):
+            raise CompanionError("Invalid paired device store.")
+        actual_fp = cert_sha256_pem(cert_pem)
+        if not hmac.compare_digest(actual_fp, sha256):
+            raise CompanionError("Paired certificate fingerprint mismatch.")
+        if not valid_port(port):
+            raise CompanionError("Invalid port in paired device store.")
+        if not isinstance(last_ips, list) or not all(valid_host(ip) for ip in last_ips):
+            raise CompanionError("Invalid address in paired device store.")
+        return {
+            "device_id": device_id,
+            "name": _clean_text(rec.get("name"), device_id),
+            "cert_pem": cert_pem,
+            "sha256": sha256,
+            "last_ips": list(dict.fromkeys(last_ips))[:10],
+            "port": port,
+            "paired_at": _clean_text(rec.get("paired_at"), "", max_len=40),
+        }
+
+    def load(self):
+        with self._lock:
+            if not self.path.exists():
+                self._records = {}
+                return {}
+            try:
+                raw = json.loads(self.path.read_text(encoding="utf-8"))
+            except (OSError, ValueError) as exc:
+                raise CompanionError("Could not read paired device store.") from exc
+            if not isinstance(raw, dict):
+                raise CompanionError("Invalid paired device store.")
+            validated = {}
+            for key, rec in raw.items():
+                validated[key] = self._validate_record(key, rec)
+            self._records = validated
+            return self._copy_all()
+
+    def save(self):
+        with self._lock:
+            payload = json.dumps(self._records, indent=2, sort_keys=True) + "\n"
+            _write_private_file(self.path, payload.encode("utf-8"))
+
+    def _copy_record(self, rec):
+        out = dict(rec)
+        out["last_ips"] = list(rec["last_ips"])
+        return out
+
+    def _copy_all(self):
+        return {k: self._copy_record(v) for k, v in self._records.items()}
+
+    def all(self):
+        with self._lock:
+            records = list(self._records.values())
+            records.sort(key=lambda r: r.get("paired_at", ""), reverse=True)
+            return [self._copy_record(r) for r in records]
+
+    def get(self, device_id):
+        if not valid_device_id(device_id):
+            return None
+        with self._lock:
+            rec = self._records.get(device_id)
+            return self._copy_record(rec) if rec else None
+
+    def primary(self):
+        records = self.all()
+        return records[0] if records else None
+
+    def upsert(self, device_id, name, cert_pem, sha256, ip=None, port=DEFAULT_PORT):
+        if not valid_device_id(device_id):
+            raise CompanionError("Invalid device ID.")
+        if not valid_sha256(sha256):
+            raise CompanionError("Invalid certificate fingerprint.")
+        if not valid_port(port):
+            raise CompanionError("Invalid port.")
+        actual_fp = cert_sha256_pem(cert_pem)
+        if not hmac.compare_digest(actual_fp, sha256):
+            raise CompanionError("Certificate fingerprint does not match certificate.")
+        ips = []
+        if ip is not None and ip != "":
+            if not valid_host(ip):
+                raise CompanionError("Invalid phone address.")
+            ips.append(ip)
+        with self._lock:
+            existing = self._records.get(device_id)
+            if existing:
+                for old_ip in existing.get("last_ips", []):
+                    if old_ip not in ips:
+                        ips.append(old_ip)
+            rec = {
+                "device_id": device_id,
+                "name": _clean_text(name, device_id),
+                "cert_pem": cert_pem,
+                "sha256": sha256,
+                "last_ips": ips[:10],
+                "port": port,
+                "paired_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+            }
+            self._records[device_id] = rec
+            self.save()
+            return self._copy_record(rec)
+
+    def remove(self, device_id):
+        if not valid_device_id(device_id):
+            return False
+        with self._lock:
+            if device_id not in self._records:
+                return False
+            del self._records[device_id]
+            self.save()
+            return True
+
+    def record_ip(self, device_id, ip, port=DEFAULT_PORT):
+        if not valid_host(ip):
+            raise CompanionError("Invalid phone address.")
+        if not valid_port(port):
+            raise CompanionError("Invalid port.")
+        with self._lock:
+            rec = self._records.get(device_id)
+            if rec is None:
+                raise CompanionError("Device is not paired.")
+            ips = [ip] + [old for old in rec["last_ips"] if old != ip]
+            rec["last_ips"] = ips[:10]
+            rec["port"] = port
+            self.save()
+            return self._copy_record(rec)
+
+
+# ---------------------------------------------------------------------------
+# Discovery
+# ---------------------------------------------------------------------------
+
+def parse_default_gateway(output):
+    if not isinstance(output, str):
+        return None
+    for match in _GATEWAY_RE.finditer(output):
+        ip = match.group(1)
+        if valid_ipv4(ip):
+            return ip
+    return None
+
+
+def default_gateway(timeout=3.0):
+    if not shutil.which("ip"):
+        return None
+    try:
+        proc = sp.run(
+            ["ip", "-4", "route", "show", "default"],
+            check=False, stdin=sp.DEVNULL, capture_output=True, text=True, timeout=timeout,
+        )
+    except (OSError, sp.SubprocessError):
+        return None
+    if proc.returncode != 0:
+        return None
+    return parse_default_gateway(proc.stdout)
+
+
+def _unescape_avahi(text):
+    def repl(match):
+        token = match.group(1)
+        if token == "\\":
+            return "\\"
+        try:
+            code = int(token)
+        except ValueError:
+            return match.group(0)
+        return chr(code) if 0 <= code <= 255 else match.group(0)
+    return _AVAHI_ESC_RE.sub(repl, text)
+
+
+def parse_avahi_output(output):
+    if not isinstance(output, str):
+        return []
+    found = []
+    seen = set()
+    for line in output.splitlines():
+        if not line.startswith("=;"):
+            continue
+        parts = line.split(";")
+        if len(parts) < 9:
+            continue
+        if parts[2] != "IPv4" or parts[4] != "_phonecam._tcp":
+            continue
+        name = _clean_text(_unescape_avahi(parts[3]), "PhoneCam")
+        host = _clean_text(_unescape_avahi(parts[6]), "")
+        ip = parts[7].strip()
+        port_text = parts[8].strip()
+        if not valid_ipv4(ip):
+            continue
+        if not port_text.isdigit() or (len(port_text) > 1 and port_text.startswith("0")):
+            continue
+        port = int(port_text)
+        if not valid_port(port):
+            continue
+        key = (ip, port)
+        if key in seen:
+            continue
+        seen.add(key)
+        found.append({"name": name, "host": host, "ip": ip, "port": port})
+    return found
+
+
+def mdns_discover(timeout=2.5):
+    if not shutil.which("avahi-browse"):
+        return []
+    try:
+        proc = sp.run(
+            ["avahi-browse", "-rpt", "_phonecam._tcp"],
+            check=False, stdin=sp.DEVNULL, capture_output=True, text=True, timeout=timeout,
+        )
+        return parse_avahi_output(proc.stdout)
+    except sp.TimeoutExpired as exc:
+        out = exc.stdout if isinstance(exc.stdout, str) else ""
+        return parse_avahi_output(out)
+    except (OSError, sp.SubprocessError):
+        return []
+
+
+def candidate_endpoints(store, explicit="", default_port=DEFAULT_PORT,
+                        gateway=_UNSET, mdns=_UNSET):
+    """Return ordered, deduplicated list of (ip, port, source)."""
+    candidates = []
+    seen = set()
+
+    def add(host, port, source):
+        key = (host, port)
+        if key not in seen:
+            seen.add(key)
+            candidates.append((host, port, source))
+
+    if explicit:
+        host, port = parse_endpoint(explicit, default_port=default_port)
+        add(host, port, "explicit")
+
+    primary = store.primary() if store is not None else None
+    gw_port = default_port
+    if default_port == DEFAULT_PORT and primary is not None:
+        gw_port = primary["port"]
+
+    gw = default_gateway() if gateway is _UNSET else gateway
+    if gw and valid_ipv4(gw):
+        add(gw, gw_port, "gateway")
+
+    discovered = mdns_discover() if mdns is _UNSET else (mdns or [])
+    for item in discovered:
+        ip = item.get("ip")
+        port = item.get("port")
+        if valid_ipv4(ip) and valid_port(port):
+            add(ip, port, "mdns")
+
+    if store is not None:
+        for rec in store.all():
+            rec_port = rec["port"]
+            for ip in rec.get("last_ips", []):
+                if valid_host(ip):
+                    add(ip, rec_port, "cached")
+
+    return candidates
+
+
+# ---------------------------------------------------------------------------
+# QR pairing payload & PNG rendering
+# ---------------------------------------------------------------------------
+
+def new_pair_session(laptop_fp, laptop_name=None, ttl=PAIR_WINDOW_SECONDS):
+    if not valid_sha256(laptop_fp):
+        raise CompanionError("Invalid laptop certificate fingerprint.")
+    name = _clean_text(laptop_name, default_laptop_name(), max_len=64)
+    token = secrets.token_hex(16)
+    now = time.time()
+    mono = time.monotonic()
+    payload = {
+        "v": 1,
+        "kind": "phonecam-pair",
+        "laptop_fp": laptop_fp,
+        "token": token,
+        "name": name,
+    }
+    payload_json = json.dumps(payload, separators=(",", ":"), ensure_ascii=True)
+    return {
+        "v": 1,
+        "kind": "phonecam-pair",
+        "laptop_fp": laptop_fp,
+        "token": token,
+        "name": name,
+        "created_at": now,
+        "expires_at": now + ttl,
+        "expires_mono": mono + ttl,
+        "used": False,
+        "payload": payload,
+        "payload_json": payload_json,
+    }
+
+
+def render_qr_png(payload_json, out_path):
+    if not isinstance(payload_json, str) or not payload_json:
+        raise CompanionError("Invalid QR payload.")
+    if not shutil.which("qrencode"):
+        raise CompanionError("Install qrencode before QR pairing.")
+    dest = Path(out_path)
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp_name = tempfile.mkstemp(prefix=".qr-", suffix=".png", dir=dest.parent)
+    os.close(fd)
+    tmp_path = Path(tmp_name)
+    try:
+        _chmod_safe(tmp_path, 0o600)
+        sp.run(
+            ["qrencode", "-t", "PNG", "-o", str(tmp_path), "-s", "6", "-m", "2",
+             "--", payload_json],
+            check=True, stdin=sp.DEVNULL, capture_output=True, text=True, timeout=10,
+        )
+        _chmod_safe(tmp_path, 0o600)
+        os.replace(tmp_path, dest)
+        _chmod_safe(dest, 0o600)
+    except (OSError, sp.SubprocessError) as exc:
+        try:
+            tmp_path.unlink(missing_ok=True)
+        except OSError:
+            pass
+        raise CompanionError("Failed to render QR code.") from None
+    return dest
+
+
+def render_qr_rgba(png_path, rgba_path, size=240):
+    """Convert a QR PNG into raw square RGBA pixels (0o600, atomic) for Blood UI."""
+    if not shutil.which("ffmpeg"):
+        raise CompanionError("Install ffmpeg before QR pairing.")
+    if not isinstance(size, int) or isinstance(size, bool) or not 64 <= size <= 1024:
+        raise CompanionError("Invalid QR image size.")
+    dest = Path(rgba_path)
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp_name = tempfile.mkstemp(prefix=".qr-", suffix=".rgba", dir=dest.parent)
+    os.close(fd)
+    tmp_path = Path(tmp_name)
+    try:
+        _chmod_safe(tmp_path, 0o600)
+        sp.run(
+            [
+                "ffmpeg", "-nostdin", "-loglevel", "error", "-y",
+                "-i", str(png_path),
+                "-vf", f"scale={size}:{size}:flags=neighbor",
+                "-f", "rawvideo", "-pix_fmt", "rgba", str(tmp_path),
+            ],
+            check=True, stdin=sp.DEVNULL, capture_output=True, text=True, timeout=10,
+        )
+        if tmp_path.stat().st_size != size * size * 4:
+            raise CompanionError("Failed to render QR pixels.")
+        _chmod_safe(tmp_path, 0o600)
+        os.replace(tmp_path, dest)
+        _chmod_safe(dest, 0o600)
+    except CompanionError:
+        try:
+            tmp_path.unlink(missing_ok=True)
+        except OSError:
+            pass
+        raise
+    except (OSError, sp.SubprocessError):
+        try:
+            tmp_path.unlink(missing_ok=True)
+        except OSError:
+            pass
+        raise CompanionError("Failed to render QR pixels.") from None
+    return dest, size, size
+
+
+# ---------------------------------------------------------------------------
+# Framing helpers
+# ---------------------------------------------------------------------------
+
+def _recv_exact(sock, length):
+    if length == 0:
+        return b""
+    buf = bytearray(length)
+    view = memoryview(buf)
+    pos = 0
+    while pos < length:
+        nread = sock.recv_into(view[pos:], length - pos)
+        if nread == 0:
+            if pos == 0:
+                raise EOFError("Connection closed.")
+            raise EOFError("Truncated frame.")
+        pos += nread
+    return bytes(buf)
+
+
+def send_frame(sock, msg_type, payload=b"", pts_us=0):
+    if msg_type not in VALID_MSG_TYPES:
+        raise CompanionError(f"Unknown frame type: {msg_type}")
+    if isinstance(payload, (bytearray, memoryview)):
+        data = bytes(payload)
+    elif isinstance(payload, bytes):
+        data = payload
+    else:
+        raise CompanionError("Frame payload must be bytes.")
+    if msg_type == MSG_HEARTBEAT and data:
+        raise CompanionError("Heartbeat frame must be empty.")
+    if len(data) > MAX_PAYLOAD:
+        raise CompanionError("Frame payload exceeds maximum size.")
+    if not isinstance(pts_us, int) or isinstance(pts_us, bool) or not 0 <= pts_us <= 0xFFFFFFFFFFFFFFFF:
+        raise CompanionError("Invalid frame timestamp.")
+    header = FRAME_HEADER.pack(msg_type, len(data), pts_us)
+    if len(data) <= 65536:
+        sock.sendall(header + data)
+    else:
+        sock.sendall(header)
+        sock.sendall(data)
+
+
+def recv_frame(sock):
+    header = _recv_exact(sock, FRAME_HEADER.size)
+    msg_type, payload_len, pts_us = FRAME_HEADER.unpack(header)
+    if msg_type not in VALID_MSG_TYPES:
+        raise CompanionError(f"Unknown frame type: {msg_type}")
+    if payload_len > MAX_PAYLOAD:
+        raise CompanionError("Frame payload exceeds maximum size.")
+    if msg_type == MSG_HEARTBEAT and payload_len != 0:
+        raise CompanionError("Heartbeat frame must be empty.")
+    payload = _recv_exact(sock, payload_len)
+    return msg_type, pts_us, payload
+
+
+def send_ctrl(sock, obj):
+    if not isinstance(obj, dict):
+        raise CompanionError("Control message must be a JSON object.")
+    data = json.dumps(obj, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
+    send_frame(sock, MSG_CTRL, data, 0)
+
+
+def parse_ctrl(payload):
+    if not isinstance(payload, (bytes, bytearray, memoryview)):
+        raise CompanionError("Invalid control message.")
+    try:
+        obj = json.loads(bytes(payload).decode("utf-8"))
+    except (UnicodeDecodeError, ValueError) as exc:
+        raise CompanionError("Invalid control message.") from None
+    if not isinstance(obj, dict):
+        raise CompanionError("Invalid control message.")
+    return obj
+
+
+# ---------------------------------------------------------------------------
+# TLS socket helpers
+# ---------------------------------------------------------------------------
+
+def make_client_context(cert_path, key_path, peer_cert_pem=None):
+    ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+    ctx.check_hostname = False
+    ctx.minimum_version = ssl.TLSVersion.TLSv1_2
+    ctx.load_cert_chain(certfile=str(cert_path), keyfile=str(key_path))
+    if peer_cert_pem is not None:
+        if not isinstance(peer_cert_pem, str) or "BEGIN CERTIFICATE" not in peer_cert_pem:
+            raise CompanionError("Invalid pinned peer certificate.")
+        ctx.verify_mode = ssl.CERT_REQUIRED
+        ctx.load_verify_locations(cadata=peer_cert_pem)
+    else:
+        ctx.verify_mode = ssl.CERT_NONE
+    return ctx
+
+
+def _connect_tls(ctx, ip, port, timeout):
+    if not valid_host(ip) or not valid_port(port):
+        raise CompanionError("Invalid phone address.")
+    raw_sock = None
+    ssock = None
+    try:
+        raw_sock = socket.create_connection((ip, port), timeout=timeout)
+        try:
+            raw_sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+        except OSError:
+            pass
+        try:
+            raw_sock.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 65536)
+        except OSError:
+            pass
+        ssock = ctx.wrap_socket(raw_sock, server_hostname=None)
+        ssock.settimeout(timeout)
+        return ssock
+    except ssl.SSLCertVerificationError:
+        if ssock is not None:
+            ssock.close()
+        elif raw_sock is not None:
+            raw_sock.close()
+        raise CompanionError("Server certificate does not match paired phone.") from None
+    except (ssl.SSLError, OSError) as exc:
+        if ssock is not None:
+            ssock.close()
+        elif raw_sock is not None:
+            raw_sock.close()
+        raise CompanionError(f"Could not connect to {ip}:{port}.") from exc
+
+
+def _recv_ctrl_until(sock, deadline, secrets_to_scrub=()):
+    while True:
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise CompanionError("Timed out waiting for phone response.")
+        if sock.pending() == 0:
+            readable, _, _ = select.select([sock], [], [], min(remaining, 0.25))
+            if not readable:
+                continue
+        sock.settimeout(max(0.5, min(remaining, 5.0)))
+        msg_type, _pts, payload = recv_frame(sock)
+        if msg_type == MSG_HEARTBEAT:
+            continue
+        if msg_type != MSG_CTRL:
+            raise CompanionError("Unexpected message from phone during handshake.")
+        return parse_ctrl(payload)
+
+
+def pair_with_phone(tls_dir, store, ip, port=DEFAULT_PORT, token=None, code=None,
+                    laptop_name=None, timeout=10.0):
+    """Pair with a phone over TLS using either a QR token or a 6-digit code."""
+    if (token is None) == (code is None):
+        raise CompanionError("Specify either a QR token or a 6-digit pairing code.")
+    if token is not None:
+        if not isinstance(token, str) or not _HEX32_RE.fullmatch(token):
+            raise CompanionError("Invalid pairing token format.")
+    if code is not None:
+        if not isinstance(code, str) or not _CODE6_RE.fullmatch(code):
+            raise CompanionError("Pairing code must be 6 digits.")
+    if not valid_host(ip) or not valid_port(port):
+        raise CompanionError("Invalid phone address.")
+
+    cert_path, key_path, laptop_fp = ensure_identity(tls_dir)
+    device_id = laptop_fp[:16]
+    name = _clean_text(laptop_name, default_laptop_name(), max_len=64)
+    ctx = make_client_context(cert_path, key_path, peer_cert_pem=None)
+
+    ssock = _connect_tls(ctx, ip, port, timeout)
+    try:
+        peer_der = ssock.getpeercert(binary_form=True)
+        if not peer_der:
+            raise CompanionError("Phone did not present a TLS certificate.")
+        actual_fp = cert_sha256_der(peer_der)
+
+        if token is not None:
+            send_ctrl(ssock, {
+                "type": "pair_request",
+                "v": 1,
+                "token": token,
+                "device_id": device_id,
+                "name": name,
+            })
+        else:
+            send_ctrl(ssock, {
+                "type": "pair_code",
+                "v": 1,
+                "code": code,
+                "device_id": device_id,
+                "name": name,
+            })
+
+        reply = _recv_ctrl_until(
+            ssock, time.monotonic() + timeout,
+            secrets_to_scrub=(token or code,),
+        )
+        rtype = reply.get("type")
+        if rtype == "error":
+            raise CompanionError(_safe_peer_error(reply, secrets_to_scrub=(token or code,)))
+        if rtype != "pair_ok":
+            raise CompanionError("Pairing failed: unexpected response from phone.")
+
+        phone_fp = reply.get("phone_fp")
+        if not valid_sha256(phone_fp) or not hmac.compare_digest(phone_fp, actual_fp):
+            raise CompanionError("Phone certificate fingerprint mismatch.")
+
+        phone_id = reply.get("device_id") or actual_fp[:16]
+        if not valid_device_id(phone_id):
+            raise CompanionError("Phone returned an invalid device ID.")
+        phone_name = _clean_text(reply.get("name"), phone_id)
+        peer_pem = ssl.DER_cert_to_PEM_cert(peer_der)
+        return store.upsert(phone_id, phone_name, peer_pem, actual_fp, ip=ip, port=port)
+    except CompanionError:
+        raise
+    except (EOFError, ssl.SSLError, OSError):
+        raise CompanionError("Pairing connection closed before completion.") from None
+    finally:
+        try:
+            ssock.close()
+        except OSError:
+            pass
+
+
+def connect_paired(tls_dir, store, ip, port=DEFAULT_PORT, device_id=None,
+                   laptop_name=None, timeout=8.0, persist_ip=True):
+    """Connect to a paired phone with strict mTLS certificate pinning."""
+    if not valid_host(ip) or not valid_port(port):
+        raise CompanionError("Invalid phone address.")
+    record = store.get(device_id) if device_id is not None else store.primary()
+    if record is None:
+        raise CompanionError("No paired phone found. Pair your phone first.")
+
+    cert_path, key_path, laptop_fp = ensure_identity(tls_dir)
+    name = _clean_text(laptop_name, default_laptop_name(), max_len=64)
+    ctx = make_client_context(cert_path, key_path, peer_cert_pem=record["cert_pem"])
+
+    ssock = _connect_tls(ctx, ip, port, timeout)
+    try:
+        peer_der = ssock.getpeercert(binary_form=True)
+        if not peer_der:
+            raise CompanionError("Phone did not present a TLS certificate.")
+        actual_fp = cert_sha256_der(peer_der)
+        if not hmac.compare_digest(actual_fp, record["sha256"]):
+            raise CompanionError("Server certificate does not match paired phone.")
+
+        send_ctrl(ssock, {
+            "type": "hello",
+            "v": 1,
+            "role": "laptop",
+            "device_id": laptop_fp[:16],
+            "name": name,
+        })
+        reply = _recv_ctrl_until(ssock, time.monotonic() + timeout)
+        rtype = reply.get("type")
+        if rtype == "error":
+            raise CompanionError(_safe_peer_error(reply))
+        if rtype != "hello_ok":
+            raise CompanionError("Unexpected handshake response from phone.")
+        reply_id = reply.get("device_id")
+        if reply_id is not None and reply_id != record["device_id"]:
+            raise CompanionError("Phone device ID does not match paired record.")
+        updated = store.record_ip(record["device_id"], ip, port) if persist_ip else record
+        return ssock, updated, reply
+    except CompanionError:
+        try:
+            ssock.close()
+        except OSError:
+            pass
+        raise
+    except (EOFError, ssl.SSLError, OSError):
+        try:
+            ssock.close()
+        except OSError:
+            pass
+        raise CompanionError("Phone closed connection during handshake.") from None
+    except BaseException:
+        try:
+            ssock.close()
+        except OSError:
+            pass
+        raise
+
+
+def unpair(store, device_id=None):
+    """Remove a paired phone pin from the store. Returns True if removed."""
+    if device_id is not None:
+        return store.remove(device_id)
+    primary = store.primary()
+    if primary is None:
+        return False
+    return store.remove(primary["device_id"])
+
+
+def is_h264_keyframe(payload):
+    """Return True if Annex-B H.264 payload contains an IDR slice (5) or SPS (7) NAL."""
+    if not isinstance(payload, (bytes, bytearray, memoryview)):
+        return False
+    buf = bytes(payload) if not isinstance(payload, bytes) else payload
+    n = len(buf)
+    pos = 0
+    while pos + 3 < n:
+        idx = buf.find(b"\x00\x00\x01", pos)
+        if idx == -1 or idx + 3 >= n:
+            return False
+        nal_type = buf[idx + 3] & 0x1F
+        if nal_type in (5, 7):
+            return True
+        pos = idx + 4
+    return False
+
+
+def is_hevc_keyframe(payload):
+    """Return True if Annex-B HEVC payload contains an IRAP slice (16..21) or VPS (32) NAL."""
+    if not isinstance(payload, (bytes, bytearray, memoryview)):
+        return False
+    buf = bytes(payload) if not isinstance(payload, bytes) else payload
+    n = len(buf)
+    pos = 0
+    while pos + 3 < n:
+        idx = buf.find(b"\x00\x00\x01", pos)
+        if idx == -1 or idx + 3 >= n:
+            return False
+        nal_type = (buf[idx + 3] >> 1) & 0x3F
+        if 16 <= nal_type <= 21 or nal_type == 32:
+            return True
+        pos = idx + 4
+    return False
+
+
+def is_video_keyframe(payload, codec="h264"):
+    return is_hevc_keyframe(payload) if codec == "hevc" else is_h264_keyframe(payload)
+
+
+_CONTROL_CMDS = frozenset((
+    "set_zoom",
+    "set_torch",
+    "set_exposure",
+    "set_mirror",
+    "set_lock",
+    "request_keyframe",
+))
+
+
+def send_control_cmd(sock, cmd_type, **fields):
+    """Validate and send an optional live camera-control CTRL_JSON command."""
+    if sock is None:
+        raise CompanionError("Control socket is not connected.")
+    if not isinstance(cmd_type, str) or cmd_type not in _CONTROL_CMDS:
+        raise CompanionError("Unsupported control command.")
+
+    if cmd_type == "set_zoom":
+        if set(fields) != {"ratio"}:
+            raise CompanionError("set_zoom requires ratio.")
+        ratio = fields["ratio"]
+        if (not isinstance(ratio, (int, float)) or isinstance(ratio, bool)
+                or not math.isfinite(ratio) or not 0.5 <= ratio <= 20.0):
+            raise CompanionError("Invalid zoom ratio.")
+        payload = {"type": "set_zoom", "ratio": float(ratio)}
+    elif cmd_type == "set_torch":
+        if set(fields) != {"enabled"} or not isinstance(fields["enabled"], bool):
+            raise CompanionError("set_torch requires boolean enabled.")
+        payload = {"type": "set_torch", "enabled": fields["enabled"]}
+    elif cmd_type == "set_exposure":
+        if set(fields) != {"ev"}:
+            raise CompanionError("set_exposure requires integer ev.")
+        ev = fields["ev"]
+        if not isinstance(ev, int) or isinstance(ev, bool) or not -24 <= ev <= 24:
+            raise CompanionError("Invalid exposure value.")
+        payload = {"type": "set_exposure", "ev": ev}
+    elif cmd_type == "set_mirror":
+        if set(fields) != {"enabled"} or not isinstance(fields["enabled"], bool):
+            raise CompanionError("set_mirror requires boolean enabled.")
+        payload = {"type": "set_mirror", "enabled": fields["enabled"]}
+    elif cmd_type == "set_lock":
+        if set(fields) != {"locked"} or not isinstance(fields["locked"], bool):
+            raise CompanionError("set_lock requires boolean locked.")
+        payload = {"type": "set_lock", "locked": fields["locked"]}
+    else:  # request_keyframe
+        if fields:
+            raise CompanionError("request_keyframe does not accept fields.")
+        payload = {"type": "request_keyframe"}
+
+    send_ctrl(sock, payload)
+
+
+def _parse_stats_ctrl(ctrl):
+    """Extract bounded numeric telemetry fields from an optional stats CTRL_JSON."""
+    if not isinstance(ctrl, dict) or ctrl.get("type") != "stats":
+        return {}
+    out = {}
+    fps = ctrl.get("fps")
+    if (isinstance(fps, (int, float)) and not isinstance(fps, bool)
+            and math.isfinite(fps) and 0 <= fps <= 240):
+        out["fps"] = round(float(fps), 2)
+    dropped = ctrl.get("dropped")
+    if isinstance(dropped, int) and not isinstance(dropped, bool) and 0 <= dropped <= 1_000_000_000:
+        out["dropped"] = dropped
+    battery = ctrl.get("battery")
+    if (isinstance(battery, (int, float)) and not isinstance(battery, bool)
+            and math.isfinite(battery) and 0 <= battery <= 100):
+        out["battery"] = round(float(battery), 1)
+    temp_c = ctrl.get("temp_c")
+    if (isinstance(temp_c, (int, float)) and not isinstance(temp_c, bool)
+            and math.isfinite(temp_c) and -50 <= temp_c <= 150):
+        out["temp_c"] = round(float(temp_c), 1)
+    rtt = ctrl.get("rtt_ms")
+    if type(rtt) is int and 0 <= rtt <= 60_000:
+        out["rtt_ms"] = rtt
+    return out
+
+
+# ---------------------------------------------------------------------------
+# Media pipeline helpers
+# ---------------------------------------------------------------------------
+
+def valid_v4l2_device(path):
+    return isinstance(path, str) and bool(re.fullmatch(r"/dev/video[0-9]+", path))
+
+
+def build_v4l2_ffmpeg_cmd(codec="h264", width=0, height=0, v4l2_device=""):
+    """Build low-latency ffmpeg command writing decoded YUV420P into v4l2loopback."""
+    if not valid_v4l2_device(v4l2_device):
+        raise CompanionError("Invalid virtual camera device.")
+    fmt = "hevc" if codec == "hevc" else "h264"
+    cmd = [
+        "ffmpeg", "-nostdin", "-loglevel", "error",
+        "-flags", "low_delay",
+        "-probesize", "32768",
+        "-analyzeduration", "0",
+        "-avioflags", "direct",
+        "-threads", "2",
+        "-f", fmt, "-i", "pipe:0",
+    ]
+    if width > 0 and height > 0:
+        cmd += ["-vf", f"scale={width}:{height}:flags=fast_bilinear"]
+    cmd += ["-fps_mode", "passthrough", "-f", "v4l2", "-pix_fmt", "yuv420p", v4l2_device]
+    return cmd
+
+
+def build_preview_ffmpeg_cmd(codec="h264", width=0, height=0):
+    """Build low-latency ffmpeg command for embedded RGBA preview."""
+    fmt = "hevc" if codec == "hevc" else "h264"
+    cmd = [
+        "ffmpeg", "-nostdin", "-loglevel", "error",
+        "-flags", "low_delay",
+        "-probesize", "32768",
+        "-analyzeduration", "0",
+        "-avioflags", "direct",
+        "-threads", "2",
+        "-f", fmt, "-i", "pipe:0",
+    ]
+    if width > 0 and height > 0:
+        cmd += ["-vf", f"scale={width}:{height}:flags=fast_bilinear"]
+    cmd += [
+        "-fps_mode", "passthrough",
+        "-flush_packets", "1",
+        "-f", "rawvideo", "-pix_fmt", "rgba", "pipe:1",
+    ]
+    return cmd
+
+
+def build_separate_ffplay_cmd(title="PhoneCam Preview", codec="h264"):
+    """Build low-latency ffplay command for separate-window video preview."""
+    fmt = "hevc" if codec == "hevc" else "h264"
+    return [
+        "ffplay", "-loglevel", "error",
+        "-probesize", "131072",
+        "-analyzeduration", "0",
+        "-flags", "low_delay",
+        "-framedrop",
+        "-sync", "ext",
+        "-window_title", title,
+        "-f", fmt, "-i", "pipe:0",
+    ]
+
+
+def build_audio_decode_cmd():
+    """Build low-latency ffmpeg command for AAC-ADTS to s16le PCM decoding."""
+    return [
+        "ffmpeg", "-nostdin", "-loglevel", "error",
+        "-flags", "low_delay",
+        "-probesize", "4096",
+        "-analyzeduration", "0",
+        "-f", "aac", "-i", "pipe:0",
+        "-flush_packets", "1",
+        "-f", "s16le", "-ac", "1", "-ar", "48000", "pipe:1",
+    ]
+
+
+def build_pacat_cmd():
+    """Build low-latency pacat command for live phone mic listening."""
+    return [
+        "pacat", "--raw", "--rate=48000", "--channels=1", "--format=s16le",
+        "--latency-msec=25", "--client-name=PhoneCam",
+    ]
+
+
+class _PipeFeeder:
+    """Bounded async writer so slow preview/audio subprocesses do not block I/O."""
+
+    def __init__(self, stream, maxsize=64, drop_on_full=False, keyframe_aligned=False,
+                 on_drop=None, codec="h264"):
+        self._stream = stream
+        self._queue = queue.Queue(maxsize=maxsize)
+        self._drop_on_full = drop_on_full
+        self._keyframe_aligned = keyframe_aligned
+        self._on_drop = on_drop
+        self._codec = codec
+        self._waiting_for_keyframe = False
+        self._lock = threading.Lock()
+        self.dropped_frames = 0
+        self._closed = False
+        self._failed = False
+        self._thread = threading.Thread(target=self._run, daemon=True)
+        self._thread.start()
+
+    @property
+    def waiting_for_keyframe(self):
+        with self._lock:
+            return self._waiting_for_keyframe
+
+    def _run(self):
+        try:
+            while True:
+                item = self._queue.get()
+                if item is None:
+                    break
+                if self._failed:
+                    continue
+                try:
+                    self._stream.write(item)
+                    self._stream.flush()
+                except (BrokenPipeError, OSError, ValueError):
+                    self._failed = True
+        finally:
+            try:
+                self._stream.close()
+            except OSError:
+                pass
+
+    def put(self, data):
+        if self._closed or self._failed:
+            return False
+        if self._keyframe_aligned:
+            is_kf = is_video_keyframe(data, self._codec)
+            notify_drop = False
+            with self._lock:
+                if self._waiting_for_keyframe and not is_kf:
+                    self.dropped_frames += 1
+                    return False
+                try:
+                    self._queue.put_nowait(data)
+                    self._waiting_for_keyframe = False
+                    return True
+                except queue.Full:
+                    self._waiting_for_keyframe = True
+                    self.dropped_frames += 1
+                    notify_drop = True
+            if notify_drop and self._on_drop is not None:
+                try:
+                    self._on_drop()
+                except Exception:
+                    pass
+            return False
+        if self._drop_on_full:
+            try:
+                self._queue.put_nowait(data)
+                return True
+            except queue.Full:
+                self.dropped_frames += 1
+                return False
+        try:
+            self._queue.put(data, timeout=0.5)
+            return True
+        except queue.Full:
+            self._failed = True
+            return False
+
+    def close(self, timeout=3.0):
+        if self._closed:
+            return
+        self._closed = True
+        try:
+            self._queue.put(None, timeout=timeout)
+        except queue.Full:
+            while True:
+                try:
+                    self._queue.get_nowait()
+                except queue.Empty:
+                    break
+            try:
+                self._queue.put_nowait(None)
+            except queue.Full:
+                pass
+        self._thread.join(timeout=timeout)
+
+
+class _PreviewVideoFeeder(_PipeFeeder):
+    """Keyframe-aligned bounded writer for live H.264/HEVC preview decoding."""
+
+    def __init__(self, stream, maxsize=3, on_drop=None, codec="h264"):
+        super().__init__(stream, maxsize=maxsize, drop_on_full=True,
+                         keyframe_aligned=True, on_drop=on_drop, codec=codec)
+
+
+def _stop_proc(proc, sig=signal.SIGINT, timeout=5.0):
+    if proc is None:
+        return
+    if proc.poll() is None:
+        try:
+            proc.send_signal(sig)
+        except OSError:
+            pass
+    try:
+        proc.wait(timeout=timeout)
+    except sp.TimeoutExpired:
+        try:
+            proc.kill()
+        except OSError:
+            pass
+        try:
+            proc.wait(timeout=2.0)
+        except sp.TimeoutExpired:
+            pass
+
+
+def _read_exact_stream(stream, length):
+    buf = bytearray(length)
+    view = memoryview(buf)
+    pos = 0
+    while pos < length:
+        chunk = stream.read(length - pos)
+        if not chunk:
+            return None
+        n = len(chunk)
+        view[pos:pos + n] = chunk
+        pos += n
+    return bytes(buf)
+
+
+def _has_readable_data(stream):
+    try:
+        fd = stream.fileno()
+    except (AttributeError, OSError, ValueError):
+        return False
+    if not isinstance(fd, int) or fd < 0:
+        return False
+    try:
+        readable, _, _ = select.select([fd], [], [], 0)
+        return bool(readable)
+    except (OSError, ValueError):
+        return False
+
+
+def _preview_reader(stdout, frame_bytes, session_dir, stop_flag, max_fps=30.0):
+    seq = 0
+    last_publish = 0.0
+    # Allow ~10% jitter at 30 fps so 30 fps streams never halve to 15 fps.
+    min_interval = (0.9 / max_fps) if max_fps and max_fps > 0 else 0.0
+    try:
+        while not stop_flag.is_set():
+            frame = _read_exact_stream(stdout, frame_bytes)
+            if frame is None:
+                break
+            latest = frame
+            eof = False
+            for _ in range(8):
+                if stop_flag.is_set() or not _has_readable_data(stdout):
+                    break
+                newer = _read_exact_stream(stdout, frame_bytes)
+                if newer is None:
+                    eof = True
+                    break
+                latest = newer
+            now = time.monotonic()
+            if min_interval <= 0.0 or last_publish == 0.0 or (now - last_publish) >= min_interval:
+                if _publish_atomic(session_dir, "frame", latest):
+                    seq += 1
+                    _publish_atomic(session_dir, "frame_seq", str(seq).encode("ascii"))
+                    last_publish = now
+            if eof:
+                break
+    finally:
+        try:
+            stdout.close()
+        except OSError:
+            pass
+
+
+def _audio_reader(stdout, session_dir, peak_state, player_feeder, stop_flag):
+    chunk_size = 6144  # 64 ms at 48 kHz mono s16le
+    last_publish = 0.0
+    pending_peak = 0
+    try:
+        while not stop_flag.is_set():
+            data = stdout.read(chunk_size)
+            if not data:
+                break
+            usable = len(data) - (len(data) % 2)
+            if usable > 0:
+                samples = memoryview(data[:usable]).cast("h")
+                chunk_peak = max((abs(s) for s in samples), default=0)
+                if chunk_peak > pending_peak:
+                    pending_peak = chunk_peak
+            now = time.monotonic()
+            if now - last_publish >= 0.065:
+                peak_state["value"] = pending_peak
+                _publish_atomic(session_dir, "peak", str(pending_peak).encode("ascii"))
+                pending_peak = 0
+                last_publish = now
+            if player_feeder is not None:
+                player_feeder.put(data)
+    finally:
+        try:
+            stdout.close()
+        except OSError:
+            pass
+
+
+def _laptop_mic_level(wav_path):
+    try:
+        with wav_path.open("rb") as handle:
+            size = handle.seek(0, os.SEEK_END)
+            if size <= 0:
+                return 0
+            to_read = min(size, 7680)
+            handle.seek(size - to_read)
+            data = handle.read(to_read)
+        usable = len(data) - (len(data) % 2)
+        if usable <= 0:
+            return 0
+        return max((abs(s) for s in memoryview(data[:usable]).cast("h")), default=0)
+    except OSError:
+        return 0
+
+
+def _validate_session_options(mode, lens, rotation, mic, quality, bitrate, view, monitor):
+    if (mode not in VALID_MODES or lens not in VALID_LENSES
+            or rotation not in VALID_ROTATIONS or mic not in VALID_MICS
+            or quality not in SHAPES or bitrate not in VALID_BITRATES
+            or view not in VALID_VIEWS or monitor not in VALID_MONITORS):
+        raise CompanionError("Invalid session options.")
+
+
+def _connect_candidate(tls_dir, store, explicit, device_id, timeout):
+    candidates = candidate_endpoints(store, explicit=explicit)
+    if not candidates:
+        raise CompanionError("No phone address found. Pair over Hotspot or enter IP:port.")
+    last_exc = None
+    for ip, port, _source in candidates:
+        try:
+            return connect_paired(tls_dir, store, ip, port, device_id=device_id, timeout=timeout)
+        except CompanionError as exc:
+            last_exc = exc
+            if explicit or "not paired" in str(exc).lower() or "no paired phone" in str(exc).lower():
+                raise
+    raise last_exc or CompanionError("Could not reach paired phone.")
+
+
+def find_webrtc_bin():
+    """Return path to native/phonecam-webrtc helper if built and executable."""
+    candidate = Path(__file__).resolve().parent / "native" / "phonecam-webrtc"
+    if candidate.is_file() and os.access(candidate, os.X_OK):
+        return candidate
+    return None
+
+
+def _read_peak_file(session_dir):
+    if not session_dir:
+        return 0
+    try:
+        raw = (Path(session_dir) / "peak").read_text(encoding="ascii").strip()
+        val = int(raw)
+        return max(0, min(32768, val))
+    except (OSError, ValueError):
+        return 0
+
+
+def _finalize_video_mp4(folder, video_path, audio_path, wav_path, fps, elapsed,
+                        av_offset_ms=0, align_audio=False, video_frames=0,
+                        video_duration=None, codec="hevc", expected=None):
+    """Stream-copy timestamped WebRTC video or raw TCP HEVC to an atomic MP4."""
+    import capture
+    pending = Path(video_path).parent / "output.mp4"
+    cmd = ["ffmpeg", "-nostdin", "-loglevel", "error", "-y"]
+    if video_path.suffix == ".ts":
+        # Preserve the 90 kHz RTP timestamps, including variable frame rate and loss.
+        cmd += ["-f", "mpegts", "-i", str(video_path)]
+    else:
+        cmd += ["-fflags", "+genpts", "-r", str(fps), "-f", "hevc", "-i", str(video_path)]
+    audio = wav_path or audio_path
+    if audio is None:
+        raise CompanionError("No audio source available. Source files retained.")
+    cmd += ["-i", str(audio), "-map", "0:v:0", "-map", "1:a:0",
+            "-c:v", "copy", "-c:a", "aac", "-b:a", "160k"]
+    if video_path.suffix == ".ts":
+        # MP4 uses successive DTS values for all but the last sample. Give that
+        # final sample one nominal frame instead of FFmpeg's one-tick default.
+        cmd += ["-bsf:v", f"setts=duration={round(90000 / fps)}"]
+    if codec == "hevc":
+        cmd += ["-tag:v", "hvc1"]
+    if align_audio:
+        target_dur = video_duration or video_frames / float(fps)
+        if not 0 < target_dur <= elapsed + 2.5:
+            raise CompanionError("Invalid video duration. Source files retained.")
+        if wav_path:
+            # The local microphone starts before video and stops with it.
+            _, mic_duration = capture.probe(wav_path)
+            av_offset_ms = -max(0, round((mic_duration - target_dur) * 1000))
+        offset_ms = max(-3000, min(3000, int(av_offset_ms)))
+        parts = []
+        if offset_ms > 0:
+            parts.append(f"adelay={offset_ms}:all=1")
+        elif offset_ms < 0:
+            parts.append(f"atrim=start={(-offset_ms) / 1000.0:.3f},asetpts=PTS-STARTPTS")
+        parts.extend(["apad", f"atrim=duration={target_dur:.6f}"])
+        cmd += ["-af", ",".join(parts)]
+    cmd += ["-movflags", "+faststart", str(pending)]
+    try:
+        sp.run(cmd, check=True, stdin=sp.DEVNULL, capture_output=True, text=True, timeout=600)
+        tracks, length = capture.probe(pending)
+    except (OSError, sp.SubprocessError, capture.CaptureError) as exc:
+        stderr = getattr(exc, "stderr", "") or ""
+        if stderr:
+            print(stderr, file=sys.stderr)
+        raise CompanionError("Failed to mux recording. Recovery files retained.") from exc
+    if not {"audio", "video"} <= tracks.keys() or length < 0.2 or length > elapsed + 2.5:
+        raise CompanionError("Incomplete MP4. Source files retained.")
+    video = tracks["video"]
+    if expected and (video.get("width"), video.get("height")) != expected:
+        raise CompanionError("Unexpected video resolution. Source files retained.")
+    if video_frames and int(video.get("nb_frames", 0)) != video_frames:
+        raise CompanionError("Video frame count mismatch. Source files retained.")
+    if any(abs(float(tracks[k]["start_time"])) > 0.55 for k in ("audio", "video")):
+        raise CompanionError("Track start mismatch. Source files retained.")
+    if abs(float(tracks["audio"]["duration"]) - float(tracks["video"]["duration"])) > 0.55:
+        raise CompanionError("Audio timing mismatch. Source files retained.")
+    final = Path(folder) / (Path(video_path).parent.name.replace("Recovery-", "PhoneCam-", 1) + ".mp4")
+    os.link(pending, final)
+    return final
+
+
+def _mux_recording(h264_path, audio_path, raw_mkv, fps, av_offset_ms=0, align_audio=False,
+                   video_frames=0):
+    cmd = ["ffmpeg", "-nostdin", "-loglevel", "error", "-fflags", "+genpts"]
+    fps_val = float(fps) if fps and float(fps) > 0 else 30.0
+    fps_arg = f"{fps_val:.3f}" if isinstance(fps, float) else str(fps)
+    offset_ms = max(-3000, min(3000, int(av_offset_ms)))
+    if align_audio and audio_path is not None:
+        # Compute exact video duration so audio is trimmed/padded deterministically without
+        # triggering ffmpeg n9.1's libopus + apad + -shortest zero-duration bug.
+        if video_frames and video_frames > 0:
+            target_dur = video_frames / fps_val
+        else:
+            cnt = sp.run(
+                ["ffprobe", "-v", "error", "-count_packets", "-select_streams", "v:0",
+                 "-show_entries", "stream=nb_read_packets", "-of", "csv=p=0", str(h264_path)],
+                check=False, stdin=sp.DEVNULL, capture_output=True, text=True, timeout=30,
+            )
+            try:
+                pkts = int(cnt.stdout.strip().splitlines()[0])
+                target_dur = pkts / fps_val if pkts > 0 else 0.0
+            except (ValueError, IndexError):
+                target_dur = 0.0
+        parts = []
+        if offset_ms > 0:
+            parts.append(f"adelay={offset_ms}:all=1")
+        elif offset_ms < 0:
+            parts.append(f"atrim=start={(-offset_ms) / 1000.0:.3f},asetpts=PTS-STARTPTS")
+        parts.append("apad")
+        if target_dur > 0:
+            parts.append(f"atrim=duration={target_dur:.3f}")
+        af = ",".join(parts)
+        # Use lossless FLAC inside intermediate MKV; capture.finish() encodes final AAC 160k.
+        cmd += [
+            "-r", fps_arg, "-i", str(h264_path),
+            "-i", str(audio_path),
+            "-map", "0:v:0", "-map", "1:a:0",
+            "-c:v", "copy",
+            "-c:a", "flac",
+            "-af", af,
+        ]
+    else:
+        cmd += ["-r", fps_arg, "-i", str(h264_path)]
+        if audio_path is not None:
+            cmd += ["-i", str(audio_path), "-c:v", "copy", "-c:a", "copy"]
+        else:
+            cmd += ["-c:v", "copy"]
+    cmd.append(str(raw_mkv))
+    try:
+        sp.run(cmd, check=True, stdin=sp.DEVNULL, capture_output=True, text=True, timeout=600)
+    except (OSError, sp.SubprocessError) as exc:
+        stderr = getattr(exc, "stderr", "") or ""
+        if stderr:
+            print(stderr, file=sys.stderr)
+        raise CompanionError("Failed to mux recording. Recovery files retained.") from exc
+
+
+def _send_webrtc_stdin(proc, obj):
+    if proc is None or proc.stdin is None:
+        return False
+    try:
+        data = json.dumps(obj, separators=(",", ":")) + "\n"
+        proc.stdin.write(data)
+        proc.stdin.flush()
+        return True
+    except (BrokenPipeError, OSError, ValueError):
+        return False
+
+
+def _report_webrtc_stats(emit, stats):
+    kbps = stats.get("bitrate_kbps", 0)
+    if kbps <= 0:
+        return
+    rtt = stats.get("rtt_ms")
+    rtt_label = "RTT pending" if rtt is None else f"{rtt} ms RTT"
+    emit(f"link {kbps / 1000:.1f} Mbps  ·  {stats.get('fps', 0):.0f} fps"
+         f"  ·  {rtt_label}  ·  {stats.get('packets_lost', 0)} lost")
+ 
+def _run_webrtc_session(
+    ssock,
+    webrtc_bin,
+    mode,
+    lens,
+    rotation,
+    mic,
+    quality,
+    bitrate,
+    view,
+    monitor,
+    send_audio,
+    fps,
+    session_dir,
+    emit,
+    stop_event,
+    watch_stdin,
+    stall_timeout,
+    heartbeat_interval,
+    h264_path=None,
+    opus_path=None,
+    wav_path=None,
+    v4l2_device="",
+):
+    """Attempt WebRTC media streaming signaled over pinned mTLS TCP.
+
+    Returns (True, result_dict) once WebRTC connected and ran cleanly, or
+    (False, None) if negotiation/ICE failed before media started so caller can
+    fall back transparently to TCP streaming.
+    """
+    expected = SHAPES[quality]
+    if rotation in ("90", "270"):
+        expected = expected[::-1]
+    width, height = expected
+
+    cmd = [
+        str(webrtc_bin),
+        "--mode", mode,
+        "--width", str(width),
+        "--height", str(height),
+        "--fps", str(fps),
+        "--bitrate-kbps", str(int(bitrate) * 1000),
+        "--view", view,
+        "--monitor", monitor,
+        "--hwaccel", "auto",
+    ]
+    if send_audio:
+        cmd.append("--audio")
+    if session_dir:
+        cmd += ["--session-dir", str(session_dir)]
+    if h264_path is not None:
+        cmd += ["--h264-out", str(h264_path)]
+    if opus_path is not None:
+        cmd += ["--opus-out", str(opus_path)]
+    if v4l2_device:
+        if not valid_v4l2_device(v4l2_device):
+            raise CompanionError("Invalid virtual camera device.")
+        cmd += ["--v4l2-dev", v4l2_device]
+
+    proc = None
+    laptop_proc = None
+    stdout_q = queue.Queue()
+    reader_stop = threading.Event()
+    latest_stats = {"transport": "webrtc"}
+    done_msg = None
+    codec_video = "h264"
+    ice_failed = False
+    connected = False
+    recording_began = None
+    recording_elapsed = 0.0
+    stopped_cleanly = False
+    last_kf_req = 0.0
+
+    def _read_stdout():
+        try:
+            for line in proc.stdout:
+                if reader_stop.is_set():
+                    break
+                text = line.strip()
+                if not text:
+                    continue
+                try:
+                    stdout_q.put(json.loads(text))
+                except ValueError:
+                    continue
+        finally:
+            stdout_q.put(None)
+
+    try:
+        proc = sp.Popen(
+            cmd, stdin=sp.PIPE, stdout=sp.PIPE, stderr=sp.DEVNULL, text=True, bufsize=1,
+        )
+        reader = threading.Thread(target=_read_stdout, daemon=True)
+        reader.start()
+
+        # 1. Wait for SDP offer from native/phonecam-webrtc.
+        offer_sdp = None
+        deadline = time.monotonic() + 4.0
+        while offer_sdp is None:
+            rem = deadline - time.monotonic()
+            if rem <= 0:
+                return False, None
+            try:
+                msg = stdout_q.get(timeout=min(0.1, rem))
+            except queue.Empty:
+                continue
+            if msg is None:
+                return False, None
+            if msg.get("type") == "offer" and isinstance(msg.get("sdp"), str):
+                offer_sdp = msg["sdp"]
+            elif msg.get("type") == "error":
+                return False, None
+
+        # 2. Send offer over pinned mTLS TCP socket.
+        send_ctrl(ssock, {
+            "type": "webrtc_offer",
+            "v": 1,
+            "sdp": offer_sdp,
+            "mode": mode,
+            "lens": lens,
+            "rotation": int(rotation),
+            "quality": quality,
+            "bitrate_mbps": int(bitrate),
+            "fps": fps,
+            "audio": send_audio,
+        })
+
+        # 3. Wait for webrtc_answer (raise immediately on permission/busy/camera errors).
+        ans_deadline = time.monotonic() + min(stall_timeout, 8.0)
+        last_sent = time.monotonic()
+        answer = None
+        while answer is None:
+            now = time.monotonic()
+            if now >= ans_deadline:
+                return False, None
+            if now - last_sent >= heartbeat_interval:
+                send_frame(ssock, MSG_HEARTBEAT)
+                last_sent = now
+            if ssock.pending() == 0:
+                readable, _, _ = select.select([ssock], [], [], min(0.1, ans_deadline - now))
+                if not readable:
+                    continue
+            ssock.settimeout(max(0.5, min(stall_timeout, 5.0)))
+            msg_type, _pts, payload = recv_frame(ssock)
+            if msg_type == MSG_HEARTBEAT:
+                continue
+            if msg_type != MSG_CTRL:
+                return False, None
+            ctrl = parse_ctrl(payload)
+            ctype = ctrl.get("type")
+            if ctype == "error":
+                code = ctrl.get("code", "")
+                if code in ("busy", "camera_unavailable", "mic_unavailable", "unpaired"):
+                    raise CompanionError(_safe_peer_error(ctrl))
+                return False, None
+            if ctype == "stopped":
+                return False, None
+            if ctype == "webrtc_answer" and isinstance(ctrl.get("sdp"), str):
+                answer = ctrl
+
+        ans_w = answer.get("width")
+        ans_h = answer.get("height")
+        if (ans_w, ans_h) != (width, height):
+            try:
+                send_ctrl(ssock, {"type": "stop"})
+            except OSError:
+                pass
+            raise CompanionError("Unexpected video format from phone.")
+        if send_audio and not answer.get("audio", False):
+            try:
+                send_ctrl(ssock, {"type": "stop"})
+            except OSError:
+                pass
+            raise CompanionError("Phone microphone unavailable.")
+
+        # 4. Feed answer to helper and wait up to 5 s for ICE connection / ready.
+        if not _send_webrtc_stdin(proc, {"type": "answer", "sdp": answer["sdp"]}):
+            try:
+                send_ctrl(ssock, {"type": "stop"})
+            except OSError:
+                pass
+            return False, None
+
+        ice_deadline = time.monotonic() + 5.0
+        while not connected:
+            now = time.monotonic()
+            if now >= ice_deadline:
+                try:
+                    send_ctrl(ssock, {"type": "stop"})
+                except OSError:
+                    pass
+                return False, None
+            if now - last_sent >= heartbeat_interval:
+                send_frame(ssock, MSG_HEARTBEAT)
+                last_sent = now
+            try:
+                msg = stdout_q.get(timeout=min(0.1, ice_deadline - now))
+            except queue.Empty:
+                continue
+            if msg is None:
+                try:
+                    send_ctrl(ssock, {"type": "stop"})
+                except OSError:
+                    pass
+                return False, None
+            mtype = msg.get("type")
+            if mtype == "ready":
+                if msg.get("codec_video") in ("hevc", "h264"):
+                    codec_video = msg["codec_video"]
+                connected = True
+            elif mtype == "ice_state":
+                st = msg.get("state")
+                if st in ("connected", "completed"):
+                    connected = True
+                elif st == "failed":
+                    try:
+                        send_ctrl(ssock, {"type": "stop"})
+                    except OSError:
+                        pass
+                    return False, None
+            elif mtype == "error":
+                try:
+                    send_ctrl(ssock, {"type": "stop"})
+                except OSError:
+                    pass
+                return False, None
+
+        # 5. WebRTC connected! Start laptop mic capture if requested.
+        if wav_path is not None:
+            import capture
+            laptop_proc = sp.Popen(capture.laptop_command(wav_path, False),
+                                   stdin=sp.DEVNULL, stdout=sp.DEVNULL)
+
+        metering = (mode == "record") or (monitor != "off")
+        recording_began = time.monotonic()
+        last_recv = recording_began
+        last_sent = recording_began
+        last_sec = -1
+        last_level_report = 0.0
+        stop_requested = False
+        drain_deadline = None
+
+        while True:
+            now = time.monotonic()
+            elapsed_f = now - recording_began
+            elapsed_i = int(elapsed_f)
+            if elapsed_i != last_sec:
+                emit(f"{mode} {elapsed_i}")
+                last_sec = elapsed_i
+
+            if metering and now - last_level_report >= 0.065:
+                peak_val = (_laptop_mic_level(wav_path) if wav_path is not None
+                            else _read_peak_file(session_dir))
+                emit(f"level {60 + _level_db(peak_val)}")
+                last_level_report = now
+
+            if laptop_proc is not None and laptop_proc.poll() is not None:
+                raise CompanionError("Laptop mic stopped. Check Sound settings.")
+
+            # Drain helper events non-blockingly.
+            while True:
+                try:
+                    hmsg = stdout_q.get_nowait()
+                except queue.Empty:
+                    break
+                if hmsg is None:
+                    if not stop_requested:
+                        ice_failed = True
+                    break
+                htype = hmsg.get("type")
+                if htype == "stats":
+                    for key in ("fps", "bitrate_kbps", "dropped", "nacks", "plis", "packets_lost", "codec_video"):
+                        if key in hmsg:
+                            latest_stats[key] = hmsg[key]
+                    if hmsg.get("codec_video") in ("hevc", "h264"):
+                        codec_video = hmsg["codec_video"]
+                    latest_stats["transport"] = "webrtc"
+                    if session_dir:
+                        _publish_atomic(
+                            session_dir, "stats",
+                            json.dumps(latest_stats, separators=(",", ":"), sort_keys=True).encode("utf-8"),
+                        )
+                    _report_webrtc_stats(emit, latest_stats)
+                    last_recv = time.monotonic()
+                elif htype == "request_keyframe":
+                    if not stop_requested and (now - last_kf_req) >= 0.4:
+                        last_kf_req = now
+                        try:
+                            send_ctrl(ssock, {"type": "request_keyframe"})
+                        except OSError:
+                            pass
+                elif htype == "ice_state":
+                    if hmsg.get("state") == "failed":
+                        ice_failed = True
+                elif htype == "done":
+                    done_msg = hmsg
+                elif htype == "error":
+                    if not stop_requested:
+                        ice_failed = True
+
+            if ice_failed and not stop_requested:
+                raise CompanionError("WebRTC connection lost.")
+
+            if not stop_requested:
+                should_stop = False
+                if stop_event is not None and stop_event.is_set():
+                    should_stop = True
+                elif watch_stdin:
+                    r_stdin, _, _ = select.select([0], [], [], 0)
+                    if r_stdin:
+                        should_stop = True
+                if should_stop:
+                    stop_requested = True
+                    stopped_cleanly = True
+                    drain_deadline = now + 1.5
+                    try:
+                        send_ctrl(ssock, {"type": "stop"})
+                    except (ssl.SSLError, OSError):
+                        break
+                    break
+
+            if stop_requested and now >= drain_deadline:
+                break
+
+            if not stop_requested and now - last_recv >= stall_timeout:
+                raise CompanionError("Connection timed out: no frames or heartbeat received.")
+
+            if not stop_requested and now - last_sent >= heartbeat_interval:
+                try:
+                    send_frame(ssock, MSG_HEARTBEAT)
+                    last_sent = now
+                except (ssl.SSLError, OSError):
+                    raise CompanionError("Connection lost while sending heartbeat.") from None
+
+            if ssock.pending() == 0:
+                wait_limit = 0.065 if metering else 0.1
+                fds = [ssock]
+                if watch_stdin and not stop_requested:
+                    fds.append(0)
+                readable, _, _ = select.select(fds, [], [], wait_limit)
+                if not readable:
+                    continue
+                if 0 in readable and not stop_requested:
+                    stop_requested = True
+                    stopped_cleanly = True
+                    try:
+                        send_ctrl(ssock, {"type": "stop"})
+                    except (ssl.SSLError, OSError):
+                        pass
+                    break
+
+            ssock.settimeout(max(0.5, min(stall_timeout, 5.0)))
+            try:
+                msg_type, _pts, payload = recv_frame(ssock)
+            except EOFError:
+                if stop_requested:
+                    break
+                raise CompanionError("Phone disconnected unexpectedly.") from None
+            except (TimeoutError, ssl.SSLError, OSError):
+                if stop_requested:
+                    break
+                raise CompanionError("Connection timed out: no frames or heartbeat received.") from None
+
+            last_recv = time.monotonic()
+            if msg_type == MSG_CTRL:
+                ctrl = parse_ctrl(payload)
+                ctype = ctrl.get("type")
+                if ctype == "stats":
+                    parsed = _parse_stats_ctrl(ctrl)
+                    if parsed:
+                        # Keep receiver FPS and drops separate from the phone's capture rate.
+                        for key in ("fps", "dropped"):
+                            if key in parsed:
+                                parsed["capture_" + key] = parsed.pop(key)
+                        latest_stats.update(parsed)
+                        latest_stats["transport"] = "webrtc"
+                        if session_dir:
+                            _publish_atomic(
+                                session_dir, "stats",
+                                json.dumps(latest_stats, separators=(",", ":"), sort_keys=True).encode("utf-8"),
+                            )
+                elif ctype == "stopped":
+                    reason = ctrl.get("reason", "requested")
+                    if stop_requested or reason in ("requested", "user_stopped"):
+                        stopped_cleanly = True
+                    break
+                elif ctype == "error":
+                    raise CompanionError(_safe_peer_error(ctrl))
+
+        recording_elapsed = time.monotonic() - recording_began
+        _send_webrtc_stdin(proc, {"type": "stop"})
+        wait_end = time.monotonic() + 4.0
+        while done_msg is None and time.monotonic() < wait_end:
+            try:
+                msg = stdout_q.get(timeout=min(0.1, max(0.01, wait_end - time.monotonic())))
+            except queue.Empty:
+                continue
+            if msg is None:
+                break
+            if msg.get("type") == "done":
+                done_msg = msg
+                break
+
+        result = {
+            "stopped": stopped_cleanly,
+            "elapsed": recording_elapsed,
+            "video_frames": (done_msg or {}).get("video_frames", 0),
+            "audio_frames": (done_msg or {}).get("audio_frames", 0),
+            "av_offset_ms": (done_msg or {}).get("av_offset_ms", 0),
+            "effective_fps": (done_msg or {}).get("effective_fps", fps),
+            "video_duration": (done_msg or {}).get("video_duration"),
+            "codec_video": (done_msg or {}).get("codec_video", codec_video),
+            "stats": dict(latest_stats),
+            "transport": "webrtc",
+        }
+        return True, result
+    finally:
+        reader_stop.set()
+        _stop_proc(laptop_proc, signal.SIGINT, timeout=6.0)
+        if proc is not None:
+            if proc.poll() is None:
+                _send_webrtc_stdin(proc, {"type": "stop"})
+                try:
+                    proc.wait(timeout=3.0)
+                except sp.TimeoutExpired:
+                    _stop_proc(proc, signal.SIGTERM, timeout=2.0)
+            if proc.stdin is not None:
+                try:
+                    proc.stdin.close()
+                except OSError:
+                    pass
+            if proc.stdout is not None:
+                try:
+                    proc.stdout.close()
+                except OSError:
+                    pass
+        if not connected:
+            for p in (h264_path, opus_path):
+                if p is not None:
+                    try:
+                        p.unlink(missing_ok=True)
+                    except OSError:
+                        pass
+
+
+def _finalize_with_capture(folder, raw_mkv, wav_path, rotation, elapsed, quality):
+    # Lazy import avoids circular imports when capture.py imports companion.
+    import capture
+    try:
+        return capture.finish(folder, raw_mkv, wav_path, rotation, elapsed, quality)
+    except capture.CaptureError as exc:
+        raise CompanionError(str(exc)) from exc
+
+
+def _run_mic_test_playback(aac_path, emit, stop_event, watch_stdin):
+    stats = sp.run(
+        ["ffmpeg", "-nostdin", "-i", str(aac_path), "-af", "volumedetect", "-f", "null", "-"],
+        check=True, stdin=sp.DEVNULL, capture_output=True, text=True, timeout=10,
+    )
+    peak_match = re.search(r"max_volume:\s+([-\d.]+) dB", stats.stderr)
+    if not peak_match or float(peak_match.group(1)) < -65:
+        raise CompanionError("Almost silent. Check the mic and try again.")
+    if not shutil.which("ffplay"):
+        raise CompanionError("Install ffplay before testing microphone.")
+    player = sp.Popen(
+        ["ffplay", "-nodisp", "-autoexit", "-loglevel", "error", str(aac_path)],
+        stdin=sp.DEVNULL, stdout=sp.DEVNULL,
+    )
+    began = time.monotonic()
+    last_sec = -1
+    stopped = False
+    try:
+        while player.poll() is None:
+            elapsed = int(time.monotonic() - began)
+            if elapsed >= 10:
+                raise CompanionError("Microphone test playback timed out.")
+            if elapsed != last_sec:
+                emit(f"playing {elapsed}")
+                last_sec = elapsed
+            if stop_event is not None and stop_event.is_set():
+                stopped = True
+                break
+            if watch_stdin:
+                readable, _, _ = select.select([0], [], [], 0.1)
+                if readable:
+                    stopped = True
+                    break
+            else:
+                time.sleep(0.1)
+    finally:
+        _stop_proc(player)
+    if not stopped:
+        if player.returncode:
+            raise CompanionError("Playback failed. Check sound output.")
+        emit(f"tested Peak: {peak_match.group(1)} dBFS")
+    return peak_match.group(1)
+
+
+def run_session(
+    mode,
+    lens="back",
+    rotation="0",
+    mic="phone",
+    quality="1080",
+    bitrate="8",
+    view="embedded",
+    monitor="off",
+    endpoint="",
+    session_dir=None,
+    tls_dir=None,
+    store=None,
+    device_id=None,
+    on_report=None,
+    stop_event=None,
+    watch_stdin=False,
+    output_dir=None,
+    stall_timeout=STALL_TIMEOUT,
+    heartbeat_interval=HEARTBEAT_INTERVAL,
+    connect_timeout=8.0,
+    play_test_audio=True,
+    transport_override=None,
+    preconnected=None,
+    persist_ip=True,
+    v4l2_device="",
+):
+    """Run a preview, record, or phone mic test session over mTLS."""
+    _validate_session_options(mode, lens, rotation, mic, quality, bitrate, view, monitor)
+    if endpoint:
+        parse_endpoint(endpoint)
+    if stall_timeout <= 0 or heartbeat_interval <= 0:
+        raise CompanionError("Invalid timeout configuration.")
+    if transport_override not in (None, "auto", "tcp", "webrtc"):
+        raise CompanionError("Invalid transport override.")
+    if v4l2_device and not valid_v4l2_device(v4l2_device):
+        raise CompanionError("Invalid virtual camera device.")
+
+    emit = on_report if on_report is not None else _default_report
+    active_store = store if store is not None else PairedStore(tls_dir)
+    send_audio = (mic == "phone") and (mode != "preview" or monitor != "off")
+    if mode == "test" and mic == "laptop":
+        raise CompanionError("Use capture.py for laptop microphone testing.")
+
+    if mode != "preview" or monitor != "off":
+        if not shutil.which("ffmpeg"):
+            raise CompanionError("Install ffmpeg before streaming.")
+    if mode == "preview" and view == "embedded" and not shutil.which("ffmpeg"):
+        raise CompanionError("Install ffmpeg before preview.")
+    if view == "separate" and mode != "test" and not shutil.which("ffplay"):
+        raise CompanionError("Install ffplay before separate preview.")
+    if mode == "preview" and monitor == "listen" and mic == "phone" and not shutil.which("pacat"):
+        raise CompanionError("Install pacat before listening to phone mic.")
+    if mode == "record" and not shutil.which("ffprobe"):
+        raise CompanionError("Install ffprobe before recording.")
+
+    if preconnected is not None:
+        ssock, _record, hello = preconnected
+    elif endpoint and not persist_ip:
+        host, port = parse_endpoint(endpoint)
+        ssock, _record, hello = connect_paired(
+            tls_dir, active_store, host, port,
+            device_id=device_id, timeout=connect_timeout, persist_ip=False,
+        )
+    else:
+        ssock, _record, hello = _connect_candidate(
+            tls_dir, active_store, endpoint, device_id, connect_timeout,
+        )
+
+    transport_pref = (
+        transport_override if transport_override is not None
+        else os.environ.get("PHONECAM_COMPANION_TRANSPORT", "tcp").strip().lower()
+    )
+    webrtc_bin = find_webrtc_bin() if transport_pref in ("auto", "webrtc") else None
+    phone_supports_webrtc = bool(
+        isinstance(hello, dict)
+        and isinstance(hello.get("capabilities"), dict)
+        and hello["capabilities"].get("webrtc") is True
+    )
+    phone_supports_controls = bool(
+        isinstance(hello, dict)
+        and isinstance(hello.get("capabilities"), dict)
+        and hello["capabilities"].get("studio_controls") is True
+    )
+    phone_supports_hevc = bool(
+        isinstance(hello, dict)
+        and isinstance(hello.get("capabilities"), dict)
+        and hello["capabilities"].get("hevc") is True
+    )
+    use_webrtc = (mode in ("preview", "record")) and phone_supports_webrtc and (webrtc_bin is not None)
+
+    tmp_dir = None
+    h264_path = None
+    aac_path = None
+    wav_path = None
+    raw_mkv = None
+    h264_file = None
+    aac_file = None
+    laptop_proc = None
+    video_proc = None
+    video_feeder = None
+    video_reader = None
+    vcam_proc = None
+    vcam_feeder = None
+    audio_proc = None
+    audio_feeder = None
+    audio_reader = None
+    player_proc = None
+    player_feeder = None
+    bg_stop = threading.Event()
+    peak_state = {"value": 0}
+    video_frames = 0
+    audio_frames = 0
+    first_video_pts = None
+    last_video_pts = None
+    first_audio_pts = None
+    last_audio_pts = None
+    stopped_cleanly = False
+    recording_began = None
+    recording_elapsed = 0.0
+    fps = 30
+    folder = None
+    started_label = "testing" if mode == "test" else mode
+    completed_streaming = False
+    latest_stats = {}
+
+    try:
+        if mode == "record":
+            folder = Path(output_dir) if output_dir is not None else Path.home() / "Videos" / "PhoneCam"
+            folder.mkdir(parents=True, exist_ok=True)
+            if shutil.disk_usage(folder).free < 128 * 1024**2:
+                raise CompanionError("Low disk space. Free space before recording.")
+            tmp_dir = Path(tempfile.mkdtemp(prefix=time.strftime("Recovery-%Y%m%d-%H%M%S-"), dir=folder))
+            h264_path = tmp_dir / "video.h264"
+            aac_path = tmp_dir / "audio.aac" if mic == "phone" else None
+            wav_path = tmp_dir / "mic.wav" if mic == "laptop" else None
+            raw_mkv = tmp_dir / "camera.mkv"
+        elif mode == "test":
+            tmp_dir = Path(tempfile.mkdtemp(prefix="phonecam-test-"))
+            aac_path = tmp_dir / "sample.aac"
+
+        if use_webrtc:
+            opus_path = (tmp_dir / "audio.opus.ogg") if (mode == "record" and mic == "phone") else None
+            rtc_ran, rtc_res = _run_webrtc_session(
+                ssock=ssock,
+                webrtc_bin=webrtc_bin,
+                mode=mode,
+                lens=lens,
+                rotation=rotation,
+                mic=mic,
+                quality=quality,
+                bitrate=bitrate,
+                view=view,
+                monitor=monitor,
+                send_audio=send_audio,
+                fps=fps,
+                session_dir=session_dir,
+                emit=emit,
+                stop_event=stop_event,
+                watch_stdin=watch_stdin,
+                stall_timeout=stall_timeout,
+                heartbeat_interval=heartbeat_interval,
+                h264_path=tmp_dir / "video.ts" if mode == "record" else None,
+                opus_path=opus_path,
+                wav_path=wav_path,
+                v4l2_device=v4l2_device,
+            )
+            if rtc_ran:
+                stopped_cleanly = rtc_res["stopped"]
+                video_frames = rtc_res["video_frames"]
+                audio_frames = rtc_res["audio_frames"]
+                recording_elapsed = rtc_res["elapsed"]
+                latest_stats.update(rtc_res["stats"])
+                completed_streaming = True
+                if mode == "record":
+                    emit("saving")
+                    video_path = tmp_dir / "video.ts"
+                    if not video_path.exists() or not video_path.stat().st_size or not video_frames:
+                        raise CompanionError("No video received. Check connection and camera access.")
+                    if mic == "phone" and (not opus_path.exists() or not opus_path.stat().st_size):
+                        raise CompanionError("No phone audio received. Check microphone access.")
+                    expected = SHAPES[quality]
+                    if rotation in ("90", "270"):
+                        expected = expected[::-1]
+                    final = _finalize_video_mp4(
+                        folder, video_path, opus_path, wav_path, fps, recording_elapsed,
+                        av_offset_ms=rtc_res["av_offset_ms"], align_audio=True,
+                        video_frames=video_frames, video_duration=rtc_res["video_duration"],
+                        codec=rtc_res["codec_video"], expected=expected,
+                    )
+                    shutil.rmtree(tmp_dir, ignore_errors=True)
+                    tmp_dir = None
+                    emit(("saved " if stopped_cleanly else "partial ") + final.name)
+                    return {
+                        "final": final,
+                        "partial": not stopped_cleanly,
+                        "video_frames": video_frames,
+                        "audio_frames": audio_frames,
+                        "elapsed": recording_elapsed,
+                        "stats": dict(latest_stats),
+                        "transport": "webrtc",
+                    }
+                return {
+                    "stopped": stopped_cleanly,
+                    "video_frames": video_frames,
+                    "audio_frames": audio_frames,
+                    "elapsed": recording_elapsed,
+                    "stats": dict(latest_stats),
+                    "transport": "webrtc",
+                }
+            if transport_pref == "webrtc":
+                raise CompanionError("WebRTC failed to connect.")
+            # Otherwise fall back transparently to tuned TCP streaming.
+
+        send_ctrl(ssock, {
+            "type": "start",
+            "mode": mode,
+            "lens": lens,
+            "rotation": int(rotation),
+            "quality": quality,
+            "bitrate_mbps": int(bitrate),
+            "fps": fps,
+            "audio": send_audio,
+            "codec": "hevc" if phone_supports_hevc else "h264",
+        })
+
+        # Wait for `started`
+        start_deadline = time.monotonic() + stall_timeout
+        last_sent = time.monotonic()
+        started = None
+        while started is None:
+            now = time.monotonic()
+            if stop_event is not None and stop_event.is_set():
+                try:
+                    send_ctrl(ssock, {"type": "stop"})
+                except OSError:
+                    pass
+                return {"stopped": True, "video_frames": 0, "audio_frames": 0}
+            if watch_stdin:
+                r_stdin, _, _ = select.select([0], [], [], 0)
+                if r_stdin:
+                    try:
+                        send_ctrl(ssock, {"type": "stop"})
+                    except OSError:
+                        pass
+                    return {"stopped": True, "video_frames": 0, "audio_frames": 0}
+            if now >= start_deadline:
+                raise CompanionError("Timed out waiting for phone to start streaming.")
+            if now - last_sent >= heartbeat_interval:
+                send_frame(ssock, MSG_HEARTBEAT)
+                last_sent = now
+            if ssock.pending() == 0:
+                readable, _, _ = select.select([ssock], [], [], min(0.1, start_deadline - now))
+                if not readable:
+                    continue
+            ssock.settimeout(max(0.5, min(stall_timeout, 5.0)))
+            msg_type, _pts, payload = recv_frame(ssock)
+            if msg_type == MSG_HEARTBEAT:
+                continue
+            if msg_type != MSG_CTRL:
+                raise CompanionError("Unexpected stream data before start acknowledgement.")
+            ctrl = parse_ctrl(payload)
+            ctype = ctrl.get("type")
+            if ctype == "error":
+                raise CompanionError(_safe_peer_error(ctrl))
+            if ctype == "stopped":
+                raise CompanionError("Phone stopped before streaming started.")
+            if ctype == "started":
+                started = ctrl
+
+        width = started.get("width")
+        height = started.get("height")
+        active_codec = "hevc" if started.get("codec") == "hevc" else "h264"
+        fps_val = started.get("fps", 30)
+        if isinstance(fps_val, int) and not isinstance(fps_val, bool) and 1 <= fps_val <= 120:
+            fps = fps_val
+        if mode != "test":
+            expected = SHAPES[quality]
+            if rotation in ("90", "270"):
+                expected = expected[::-1]
+            if (width, height) != expected:
+                try:
+                    send_ctrl(ssock, {"type": "stop"})
+                except OSError:
+                    pass
+                raise CompanionError("Unexpected video format from phone.")
+        if send_audio and not started.get("audio", False):
+            try:
+                send_ctrl(ssock, {"type": "stop"})
+            except OSError:
+                pass
+            raise CompanionError("Phone microphone unavailable.")
+
+        # Open recording files and child pipelines
+        if h264_path is not None:
+            h264_file = h264_path.open("wb")
+        if aac_path is not None:
+            aac_file = aac_path.open("wb")
+        if wav_path is not None:
+            import capture
+            laptop_proc = sp.Popen(capture.laptop_command(wav_path, False),
+                                   stdin=sp.DEVNULL, stdout=sp.DEVNULL)
+
+        _last_kf_req = [0.0]
+
+        def _req_keyframe_throttled():
+            if not phone_supports_controls:
+                return
+            now_kf = time.monotonic()
+            if now_kf - _last_kf_req[0] < 0.4:
+                return
+            _last_kf_req[0] = now_kf
+            try:
+                send_ctrl(ssock, {"type": "request_keyframe"})
+            except OSError:
+                pass
+
+        if mode != "test" and view == "embedded" and session_dir:
+            video_proc = sp.Popen(
+                build_preview_ffmpeg_cmd(codec=active_codec, width=width, height=height),
+                stdin=sp.PIPE, stdout=sp.PIPE, stderr=sp.DEVNULL, bufsize=0,
+            )
+            video_feeder = _PreviewVideoFeeder(video_proc.stdin, maxsize=3,
+                                               on_drop=_req_keyframe_throttled,
+                                               codec=active_codec)
+            video_reader = threading.Thread(
+                target=_preview_reader,
+                args=(video_proc.stdout, width * height * 4, session_dir, bg_stop),
+                daemon=True,
+            )
+            video_reader.start()
+        elif mode != "test" and view == "separate":
+            title = "PhoneCam Recording" if mode == "record" else "PhoneCam Preview"
+            video_proc = sp.Popen(
+                build_separate_ffplay_cmd(title=title, codec=active_codec),
+                stdin=sp.PIPE, stdout=sp.DEVNULL, stderr=sp.DEVNULL,
+            )
+            video_feeder = _PreviewVideoFeeder(video_proc.stdin, maxsize=3,
+                                               on_drop=_req_keyframe_throttled,
+                                               codec=active_codec)
+        if mode != "test" and v4l2_device:
+            try:
+                vcam_proc = sp.Popen(
+                    build_v4l2_ffmpeg_cmd(
+                        codec=active_codec, width=width, height=height, v4l2_device=v4l2_device,
+                    ),
+                    stdin=sp.PIPE, stdout=sp.DEVNULL, stderr=sp.DEVNULL,
+                )
+                vcam_feeder = _PreviewVideoFeeder(vcam_proc.stdin, maxsize=3,
+                                                  on_drop=_req_keyframe_throttled,
+                                                  codec=active_codec)
+            except OSError:
+                vcam_proc = None
+                vcam_feeder = None
+
+        metering = mode in ("test", "record") or monitor != "off"
+        need_audio_decode = send_audio and (metering or (mode == "preview" and monitor == "listen"))
+        if need_audio_decode:
+            if mode == "preview" and monitor == "listen":
+                player_proc = sp.Popen(
+                    build_pacat_cmd(),
+                    stdin=sp.PIPE, stdout=sp.DEVNULL, stderr=sp.DEVNULL,
+                )
+                player_feeder = _PipeFeeder(player_proc.stdin, maxsize=64, drop_on_full=True)
+            audio_proc = sp.Popen(
+                build_audio_decode_cmd(),
+                stdin=sp.PIPE, stdout=sp.PIPE, stderr=sp.DEVNULL, bufsize=0,
+            )
+            audio_feeder = _PipeFeeder(audio_proc.stdin, maxsize=64, drop_on_full=(mode != "test"))
+            audio_reader = threading.Thread(
+                target=_audio_reader,
+                args=(audio_proc.stdout, session_dir, peak_state, player_feeder, bg_stop),
+                daemon=True,
+            )
+            audio_reader.start()
+
+        # Main streaming loop
+        recording_began = time.monotonic()
+        last_recv = recording_began
+        last_sent = recording_began
+        last_sec = -1
+        last_level_report = 0.0
+        stop_requested = False
+        drain_deadline = None
+
+        while True:
+            now = time.monotonic()
+            elapsed_f = now - recording_began
+            elapsed_i = int(elapsed_f)
+            if elapsed_i != last_sec:
+                emit(f"{started_label} {elapsed_i}")
+                last_sec = elapsed_i
+
+            if metering and now - last_level_report >= 0.065:
+                peak_val = (_laptop_mic_level(wav_path) if wav_path is not None
+                            else peak_state["value"])
+                emit(f"level {60 + _level_db(peak_val)}")
+                last_level_report = now
+
+            if mode == "test" and not stop_requested and elapsed_f >= 12.0:
+                raise CompanionError("Microphone test timed out.")
+
+            if laptop_proc is not None and laptop_proc.poll() is not None:
+                raise CompanionError("Laptop mic stopped. Check Sound settings.")
+
+            if not stop_requested:
+                should_stop = False
+                if stop_event is not None and stop_event.is_set():
+                    should_stop = True
+                elif watch_stdin:
+                    r_stdin, _, _ = select.select([0], [], [], 0)
+                    if r_stdin:
+                        should_stop = True
+                if should_stop:
+                    stop_requested = True
+                    stopped_cleanly = True
+                    drain_deadline = now + 1.5
+                    try:
+                        send_ctrl(ssock, {"type": "stop"})
+                    except (ssl.SSLError, OSError):
+                        break
+
+            if stop_requested and now >= drain_deadline:
+                break
+
+            if not stop_requested and now - last_recv >= stall_timeout:
+                raise CompanionError(
+                    "Connection timed out: no frames or heartbeat received."
+                )
+
+            if not stop_requested and now - last_sent >= heartbeat_interval:
+                try:
+                    send_frame(ssock, MSG_HEARTBEAT)
+                    last_sent = now
+                except (ssl.SSLError, OSError):
+                    raise CompanionError("Connection lost while sending heartbeat.") from None
+
+            if ssock.pending() == 0:
+                wait_limit = 0.065 if metering else 0.1
+                if stop_requested:
+                    wait_limit = min(wait_limit, max(0.01, drain_deadline - now))
+                fds = [ssock]
+                if watch_stdin and not stop_requested:
+                    fds.append(0)
+                readable, _, _ = select.select(fds, [], [], wait_limit)
+                if not readable:
+                    continue
+                if 0 in readable and not stop_requested:
+                    stop_requested = True
+                    stopped_cleanly = True
+                    drain_deadline = time.monotonic() + 1.5
+                    try:
+                        send_ctrl(ssock, {"type": "stop"})
+                    except (ssl.SSLError, OSError):
+                        break
+                    if ssock not in readable:
+                        continue
+
+            sock_timeout = max(0.5, min(stall_timeout, 5.0))
+            ssock.settimeout(sock_timeout)
+            try:
+                msg_type, pts_us, payload = recv_frame(ssock)
+            except EOFError:
+                if stop_requested:
+                    break
+                if mode == "test" and audio_frames > 0:
+                    stopped_cleanly = True
+                    break
+                raise CompanionError("Phone disconnected unexpectedly.") from None
+            except (TimeoutError, ssl.SSLError, OSError):
+                if stop_requested:
+                    break
+                raise CompanionError(
+                    "Connection timed out: no frames or heartbeat received."
+                ) from None
+
+            last_recv = time.monotonic()
+            if msg_type == MSG_HEARTBEAT:
+                continue
+            if msg_type == MSG_VIDEO:
+                video_frames += 1
+                if first_video_pts is None:
+                    first_video_pts = pts_us
+                last_video_pts = pts_us
+                if h264_file is not None:
+                    h264_file.write(payload)
+                if video_feeder is not None:
+                    video_feeder.put(payload)
+                if vcam_feeder is not None:
+                    vcam_feeder.put(payload)
+            elif msg_type == MSG_AUDIO:
+                audio_frames += 1
+                if first_audio_pts is None:
+                    first_audio_pts = pts_us
+                last_audio_pts = pts_us
+                if aac_file is not None:
+                    aac_file.write(payload)
+                if audio_feeder is not None:
+                    audio_feeder.put(payload)
+            elif msg_type == MSG_CTRL:
+                ctrl = parse_ctrl(payload)
+                ctype = ctrl.get("type")
+                if ctype == "stats":
+                    parsed_stats = _parse_stats_ctrl(ctrl)
+                    if parsed_stats:
+                        latest_stats.update(parsed_stats)
+                        if session_dir:
+                            _publish_atomic(
+                                session_dir,
+                                "stats",
+                                json.dumps(latest_stats, separators=(",", ":"), sort_keys=True).encode("utf-8"),
+                            )
+                elif ctype == "stopped":
+                    reason = ctrl.get("reason", "requested")
+                    if stop_requested or reason in ("requested", "user_stopped"):
+                        stopped_cleanly = True
+                    break
+                elif ctype == "error":
+                    raise CompanionError(_safe_peer_error(ctrl))
+
+        recording_elapsed = time.monotonic() - recording_began
+        completed_streaming = True
+    finally:
+        bg_stop.set()
+        try:
+            ssock.close()
+        except OSError:
+            pass
+        if h264_file is not None:
+            try:
+                h264_file.flush()
+                h264_file.close()
+            except OSError:
+                pass
+        if aac_file is not None:
+            try:
+                aac_file.flush()
+                aac_file.close()
+            except OSError:
+                pass
+        _stop_proc(laptop_proc, signal.SIGINT, timeout=6.0)
+        if video_feeder is not None:
+            video_feeder.close(timeout=2.0)
+        if video_proc is not None:
+            _stop_proc(video_proc, signal.SIGTERM, timeout=2.0)
+        if video_reader is not None:
+            video_reader.join(timeout=2.0)
+        if vcam_feeder is not None:
+            vcam_feeder.close(timeout=2.0)
+        if vcam_proc is not None:
+            _stop_proc(vcam_proc, signal.SIGTERM, timeout=2.0)
+        if audio_feeder is not None:
+            audio_feeder.close(timeout=2.0)
+        if audio_proc is not None:
+            _stop_proc(audio_proc, signal.SIGTERM, timeout=2.0)
+        if audio_reader is not None:
+            audio_reader.join(timeout=2.0)
+        if player_feeder is not None:
+            player_feeder.close(timeout=2.0)
+        if player_proc is not None:
+            _stop_proc(player_proc, signal.SIGTERM, timeout=2.0)
+        if tmp_dir is not None and not completed_streaming:
+            has_video = any(path and path.exists() and path.stat().st_size > 0
+                            for path in (h264_path, tmp_dir / "video.ts"))
+            if mode != "record" or not has_video:
+                shutil.rmtree(tmp_dir, ignore_errors=True)
+
+    if mode == "preview":
+        return {
+            "stopped": stopped_cleanly,
+            "video_frames": video_frames,
+            "audio_frames": audio_frames,
+            "elapsed": recording_elapsed,
+            "stats": dict(latest_stats),
+        }
+
+    if mode == "test":
+        try:
+            if not aac_path or not aac_path.exists() or aac_path.stat().st_size == 0:
+                raise CompanionError("Mic test failed. Check microphone access.")
+            peak_db = None
+            if play_test_audio:
+                peak_db = _run_mic_test_playback(aac_path, emit, stop_event, watch_stdin)
+            else:
+                stats = sp.run(
+                    ["ffmpeg", "-nostdin", "-i", str(aac_path), "-af", "volumedetect",
+                     "-f", "null", "-"],
+                    check=True, stdin=sp.DEVNULL, capture_output=True, text=True, timeout=10,
+                )
+                peak_match = re.search(r"max_volume:\s+([-\d.]+) dB", stats.stderr)
+                if not peak_match or float(peak_match.group(1)) < -65:
+                    raise CompanionError("Almost silent. Check the mic and try again.")
+                peak_db = peak_match.group(1)
+                emit(f"tested Peak: {peak_db} dBFS")
+            return {"stopped": stopped_cleanly, "audio_frames": audio_frames, "peak_db": peak_db}
+        finally:
+            if tmp_dir is not None:
+                shutil.rmtree(tmp_dir, ignore_errors=True)
+
+    # mode == "record"
+    emit("saving")
+    try:
+        if h264_path is None or not h264_path.exists() or h264_path.stat().st_size == 0:
+            raise CompanionError("No video received. Check connection and camera access.")
+        if mic == "phone" and (aac_path is None or not aac_path.exists() or aac_path.stat().st_size == 0):
+            raise CompanionError("No phone audio received. Check microphone access.")
+        if active_codec == "hevc":
+            # TCP timestamps share Android's monotonic origin. Exclude camera
+            # startup and preserve the measured span if the frame rate varied.
+            span_us = last_video_pts - first_video_pts
+            if video_frames > 1 and span_us > 0:
+                measured = (video_frames - 1) * 1_000_000 / span_us
+                if 1 <= measured <= 120:
+                    fps = round(measured, 6)
+            offset_ms = (first_audio_pts - first_video_pts) // 1000 if first_audio_pts is not None else 0
+            final = _finalize_video_mp4(
+                folder, h264_path, aac_path, wav_path, fps, recording_elapsed,
+                av_offset_ms=offset_ms, align_audio=True, video_frames=video_frames,
+            )
+        else:
+            _mux_recording(h264_path, aac_path, raw_mkv, fps)
+            final = _finalize_with_capture(folder, raw_mkv, wav_path, rotation, recording_elapsed, quality)
+    except Exception as exc:
+        has_video = h264_path is not None and h264_path.exists() and h264_path.stat().st_size > 0
+        if not has_video and tmp_dir is not None:
+            shutil.rmtree(tmp_dir, ignore_errors=True)
+        if isinstance(exc, CompanionError):
+            raise
+        if isinstance(exc, (OSError, ValueError, KeyError, sp.SubprocessError)):
+            print(getattr(exc, "stderr", None) or exc, file=sys.stderr)
+            raise CompanionError("Save failed. Check Recovery files in the folder.") from exc
+        raise
+    if tmp_dir is not None:
+        shutil.rmtree(tmp_dir, ignore_errors=True)
+    emit(("saved " if stopped_cleanly else "partial ") + final.name)
+    return {
+        "final": final,
+        "partial": not stopped_cleanly,
+        "video_frames": video_frames,
+        "audio_frames": audio_frames,
+        "first_video_pts": first_video_pts,
+        "last_video_pts": last_video_pts,
+        "first_audio_pts": first_audio_pts,
+        "last_audio_pts": last_audio_pts,
+        "elapsed": recording_elapsed,
+        "stats": dict(latest_stats),
+    }
+
+
+# ---------------------------------------------------------------------------
+# CLI
+# ---------------------------------------------------------------------------
+
+def _pop_option(args, flag, takes_value=True):
+    """Extract optional flag from argv list cleanly."""
+    if flag not in args:
+        return None if takes_value else False
+    idx = args.index(flag)
+    if takes_value:
+        if idx + 1 >= len(args):
+            raise CompanionError(f"Missing value for {flag}.")
+        value = args[idx + 1]
+        del args[idx:idx + 2]
+        return value
+    del args[idx]
+    return True
+
+
+def _parse_timeout(raw, default):
+    if raw is None:
+        return default
+    try:
+        value = float(raw)
+    except ValueError:
+        raise CompanionError("Invalid timeout value.") from None
+    if not math.isfinite(value) or value <= 0 or value > 3600:
+        raise CompanionError("Invalid timeout value.")
+    return value
+
+
+def _parse_port(raw, default=DEFAULT_PORT):
+    if raw is None:
+        return default
+    if not raw.isdigit() or (len(raw) > 1 and raw.startswith("0")):
+        raise CompanionError("Invalid port.")
+    value = int(raw)
+    if not valid_port(value):
+        raise CompanionError("Invalid port.")
+    return value
+
+
+def _cli_identity(args):
+    tls_dir = _pop_option(args, "--tls-dir")
+    if args:
+        raise CompanionError("Unexpected arguments for identity.")
+    cert_path, key_path, fp = ensure_identity(tls_dir)
+    _default_report(json.dumps({
+        "cert_path": str(cert_path),
+        "key_path": str(key_path),
+        "sha256": fp,
+        "device_id": fp[:16],
+    }, separators=(",", ":")))
+
+
+def _cli_status(args):
+    tls_dir = _pop_option(args, "--tls-dir")
+    if args:
+        raise CompanionError("Unexpected arguments for status.")
+    store = PairedStore(tls_dir)
+    primary = store.primary()
+    devices = []
+    for rec in store.all():
+        devices.append({
+            "device_id": rec["device_id"],
+            "name": rec["name"],
+            "sha256": rec["sha256"],
+            "last_ips": rec["last_ips"],
+            "port": rec["port"],
+            "paired_at": rec["paired_at"],
+        })
+    primary_out = None
+    if primary is not None:
+        primary_out = {
+            "device_id": primary["device_id"],
+            "name": primary["name"],
+            "sha256": primary["sha256"],
+            "last_ips": primary["last_ips"],
+            "port": primary["port"],
+            "paired_at": primary["paired_at"],
+        }
+    _default_report(json.dumps({
+        "paired": primary_out is not None,
+        "device": primary_out,
+        "devices": devices,
+    }, separators=(",", ":")))
+
+
+def _cli_discover(args):
+    tls_dir = _pop_option(args, "--tls-dir")
+    explicit = _pop_option(args, "--explicit") or ""
+    timeout = _parse_timeout(_pop_option(args, "--timeout"), 2.5)
+    if args:
+        raise CompanionError("Unexpected arguments for discover.")
+    store = PairedStore(tls_dir)
+    gw = default_gateway()
+    mdns = mdns_discover(timeout=timeout)
+    cands = candidate_endpoints(store, explicit=explicit, gateway=gw, mdns=mdns)
+    _default_report(json.dumps({
+        "gateway": gw,
+        "mdns": mdns,
+        "candidates": [{"ip": ip, "port": port, "source": src} for ip, port, src in cands],
+    }, separators=(",", ":")))
+
+
+def _resolve_cli_endpoint(ip_opt, port_opt, store):
+    if ip_opt:
+        if ":" in ip_opt:
+            host, port = parse_endpoint(ip_opt)
+            if port_opt is not None:
+                port = _parse_port(port_opt)
+            return [(host, port, "explicit")]
+        port = _parse_port(port_opt)
+        if not valid_host(ip_opt):
+            raise CompanionError("Invalid phone address.")
+        return [(ip_opt, port, "explicit")]
+    default_p = _parse_port(port_opt)
+    return candidate_endpoints(store, default_port=default_p)
+
+
+def _cli_probe(args):
+    tls_dir = _pop_option(args, "--tls-dir")
+    explicit = _pop_option(args, "--explicit") or ""
+    timeout = _parse_timeout(_pop_option(args, "--timeout"), 2.0)
+    if args:
+        raise CompanionError("Unexpected arguments for probe.")
+    store = PairedStore(tls_dir)
+    primary = store.primary()
+    if primary is None:
+        _default_report(json.dumps({"state": "unpaired"}, separators=(",", ":")))
+        return
+    try:
+        candidates = candidate_endpoints(store, explicit=explicit)
+    except CompanionError as exc:
+        _default_report(json.dumps({
+            "state": "error",
+            "name": primary["name"],
+            "message": str(exc),
+        }, separators=(",", ":")))
+        return
+    last_err = ""
+    for ip, port, source in candidates:
+        try:
+            ssock, updated, _hello = connect_paired(tls_dir, store, ip, port, timeout=timeout)
+            try:
+                ssock.close()
+            except OSError:
+                pass
+            _default_report(json.dumps({
+                "state": "ready",
+                "device_id": updated["device_id"],
+                "name": updated["name"],
+                "ip": ip,
+                "port": port,
+                "source": source,
+            }, separators=(",", ":")))
+            return
+        except CompanionError as exc:
+            last_err = str(exc)
+            if explicit:
+                break
+    _default_report(json.dumps({
+        "state": "missing",
+        "device_id": primary["device_id"],
+        "name": primary["name"],
+        "message": last_err,
+    }, separators=(",", ":")))
+
+
+def _cli_pair_qr(args):
+    tls_dir = _pop_option(args, "--tls-dir")
+    ip_opt = _pop_option(args, "--ip")
+    port_opt = _pop_option(args, "--port")
+    out_opt = _pop_option(args, "--out")
+    rgba_shm = _pop_option(args, "--rgba-shm", takes_value=False)
+    timeout = _parse_timeout(_pop_option(args, "--timeout"), float(PAIR_WINDOW_SECONDS))
+    if args:
+        raise CompanionError("Unexpected arguments for pair-qr.")
+
+    _cert_path, _key_path, laptop_fp = ensure_identity(tls_dir)
+    store = PairedStore(tls_dir)
+    session = new_pair_session(laptop_fp, ttl=timeout)
+
+    cleanup_dir = None
+    if out_opt:
+        png_path = Path(out_opt)
+    else:
+        qr_root = "/dev/shm" if rgba_shm and Path("/dev/shm").is_dir() else None
+        cleanup_dir = Path(tempfile.mkdtemp(prefix="phonecam-qr-", dir=qr_root))
+        _chmod_safe(cleanup_dir, 0o700)
+        png_path = cleanup_dir / "pair.png"
+    rgba_path = (png_path.with_suffix(".rgba")) if rgba_shm else None
+
+    try:
+        render_qr_png(session["payload_json"], png_path)
+        if rgba_path is not None:
+            rendered, w, h = render_qr_rgba(png_path, rgba_path, size=240)
+            _default_report(f"qr_rgba {rendered} {w} {h}")
+        _default_report(f"qr {png_path}")
+        deadline = time.monotonic() + timeout
+        last_err = None
+        while time.monotonic() < deadline:
+            if not sys.stdin.isatty():
+                readable, _, _ = select.select([0], [], [], 0)
+                if readable:
+                    raise CompanionError("Pairing cancelled.")
+            candidates = _resolve_cli_endpoint(ip_opt, port_opt, store)
+            for ip, port, _source in candidates:
+                if time.monotonic() >= deadline:
+                    break
+                if not sys.stdin.isatty():
+                    readable, _, _ = select.select([0], [], [], 0)
+                    if readable:
+                        raise CompanionError("Pairing cancelled.")
+                remaining = max(1.0, min(5.0, deadline - time.monotonic()))
+                try:
+                    rec = pair_with_phone(
+                        tls_dir, store, ip, port,
+                        token=session["token"], timeout=remaining,
+                    )
+                    session["used"] = True
+                    session["token"] = ""
+                    _default_report(f"paired to {rec['name']} ({ip}:{port})")
+                    return
+                except CompanionError as exc:
+                    last_err = exc
+                    msg = str(exc).lower()
+                    if "rejected" in msg or "fingerprint mismatch" in msg:
+                        raise
+            time.sleep(min(1.5, max(0.05, deadline - time.monotonic())))
+        raise last_err or CompanionError("Pairing timed out. No phone found.")
+    finally:
+        session["token"] = ""
+        session["payload"] = {}
+        session["payload_json"] = ""
+        try:
+            png_path.unlink(missing_ok=True)
+        except OSError:
+            pass
+        if rgba_path is not None:
+            try:
+                rgba_path.unlink(missing_ok=True)
+            except OSError:
+                pass
+        if cleanup_dir is not None:
+            shutil.rmtree(cleanup_dir, ignore_errors=True)
+
+
+def _cli_pair_code(args):
+    tls_dir = _pop_option(args, "--tls-dir")
+    ip_opt = _pop_option(args, "--ip")
+    port_opt = _pop_option(args, "--port")
+    code = _pop_option(args, "--code")
+    timeout = _parse_timeout(_pop_option(args, "--timeout"), 10.0)
+    if args:
+        raise CompanionError("Unexpected arguments for pair-code.")
+    if code is None:
+        code = sys.stdin.readline().strip()
+    if not _CODE6_RE.fullmatch(code):
+        raise CompanionError("Pairing code must be 6 digits.")
+
+    store = PairedStore(tls_dir)
+    candidates = _resolve_cli_endpoint(ip_opt, port_opt, store)
+    if not candidates:
+        raise CompanionError("No phone address found. Enter the phone IP:port.")
+    last_err = None
+    for ip, port, _source in candidates:
+        try:
+            rec = pair_with_phone(tls_dir, store, ip, port, code=code, timeout=timeout)
+            _default_report(f"paired to {rec['name']} ({ip}:{port})")
+            return
+        except CompanionError as exc:
+            last_err = exc
+            msg = str(exc).lower()
+            if ip_opt or "rejected" in msg or "fingerprint mismatch" in msg or "6 digits" in msg:
+                raise
+    raise last_err or CompanionError("Could not reach phone for pairing.")
+
+
+def _cli_unpair(args):
+    tls_dir = _pop_option(args, "--tls-dir")
+    device_id = _pop_option(args, "--device-id")
+    remove_all = _pop_option(args, "--all", takes_value=False)
+    if args:
+        raise CompanionError("Unexpected arguments for unpair.")
+    store = PairedStore(tls_dir)
+    if remove_all:
+        records = store.all()
+        for rec in records:
+            store.remove(rec["device_id"])
+        _default_report("unpaired all" if records else "not paired")
+        return
+    if device_id is not None:
+        if not unpair(store, device_id):
+            raise CompanionError("Paired device not found.")
+        _default_report(f"unpaired {device_id}")
+        return
+    primary = store.primary()
+    if primary is None:
+        _default_report("not paired")
+        return
+    unpair(store, primary["device_id"])
+    _default_report(f"unpaired {primary['device_id']}")
+
+
+def _cli_session(args):
+    tls_dir = _pop_option(args, "--tls-dir")
+    device_id = _pop_option(args, "--device-id")
+    output_dir = _pop_option(args, "--output-dir")
+    v4l2_device = _pop_option(args, "--v4l2-dev") or ""
+    if len(args) == 8:
+        mode, lens, rotation, mic, quality, bitrate, view, monitor = args
+        endpoint = ""
+    elif len(args) == 9:
+        mode, lens, rotation, mic, quality, bitrate, view, monitor, endpoint = args
+    else:
+        raise CompanionError("Invalid session options.")
+    _validate_session_options(mode, lens, rotation, mic, quality, bitrate, view, monitor)
+    if endpoint:
+        parse_endpoint(endpoint)
+    if v4l2_device and not valid_v4l2_device(v4l2_device):
+        raise CompanionError("Invalid virtual camera device.")
+    with tempfile.TemporaryDirectory(prefix="phonecam-", dir="/dev/shm") as session:
+        _default_report(f"source {session}")
+        run_session(
+            mode, lens, rotation, mic, quality, bitrate, view, monitor,
+            endpoint=endpoint,
+            session_dir=session,
+            tls_dir=tls_dir,
+            device_id=device_id,
+            watch_stdin=True,
+            output_dir=output_dir,
+            v4l2_device=v4l2_device,
+        )
+
+
+def main(argv=None):
+    os.umask(0o077)
+    args = list(sys.argv[1:] if argv is None else argv)
+    try:
+        if not args:
+            raise CompanionError("Missing subcommand.")
+        cmd, rest = args[0], args[1:]
+        if cmd == "identity":
+            _cli_identity(rest)
+        elif cmd == "status":
+            _cli_status(rest)
+        elif cmd == "discover":
+            _cli_discover(rest)
+        elif cmd == "probe":
+            _cli_probe(rest)
+        elif cmd == "pair-qr":
+            _cli_pair_qr(rest)
+        elif cmd == "pair-code":
+            _cli_pair_code(rest)
+        elif cmd == "unpair":
+            _cli_unpair(rest)
+        elif cmd == "session":
+            _cli_session(rest)
+        else:
+            raise CompanionError(f"Unknown subcommand: {cmd}")
+    except CompanionError as exc:
+        _default_report(f"error {exc}")
+        return 1
+    except FileNotFoundError as exc:
+        name = Path(exc.filename).name if exc.filename else "file"
+        _default_report(f"error Missing: {name}")
+        return 1
+    except (OSError, ValueError, sp.SubprocessError, KeyError) as exc:
+        print(exc, file=sys.stderr)
+        _default_report("error Companion command failed.")
+        return 1
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

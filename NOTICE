@@ -1,0 +1,34 @@
+PhoneCam
+Copyright 2026 PhoneCam contributors
+
+Licensed under the Apache License, Version 2.0 (see LICENSE).
+
+This project uses or bundles the following third-party components:
+
+1. Genymobile scrcpy (v5.2)
+   https://github.com/Genymobile/scrcpy
+   License: Apache License, Version 2.0
+   See desktop/native/LICENSE and desktop/native/NOTICE for details of the
+   PhoneCam desktop preview frame-sink patch (desktop/native/monitor.h).
+
+2. Blood compiler & UI packages (v0.0.24)
+   https://github.com/anomalyco/blood
+   License: see upstream repository LICENSE and THIRD-PARTY-NOTICES.md.
+
+3. gfx-rs/wgpu-native (v29.0.1.1)
+   https://github.com/gfx-rs/wgpu-native
+   License: Apache License, Version 2.0 or MIT License.
+
+4. Pion WebRTC & interceptors (desktop/native/webrtc/go.mod)
+   https://github.com/pion/webrtc
+   License: MIT License.
+
+5. asticode/go-astits (desktop/native/webrtc/go.mod)
+   https://github.com/asticode/go-astits
+   License: MIT License.
+
+6. Android Companion dependencies (android/app/build.gradle.kts)
+   - AndroidX Core/AppCompat & Material Components: Apache License, Version 2.0
+   - ZXing core: Apache License, Version 2.0
+   - BouncyCastle (bcpkix-jdk18on): MIT License
+   - Stream WebRTC Android (io.getstream:stream-webrtc-android): Apache License, Version 2.0

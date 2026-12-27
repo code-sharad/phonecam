@@ -1,7 +1,0 @@
-#!/usr/bin/env bash
-set -eu
-cd "$(dirname "$0")"
-export PATH="$PWD/tools:$PATH:$HOME/.local/opt/scrcpy-linux-x86_64-v5.2"
-export ADB="${ADB:-$(command -v adb || true)}"
-export LD_LIBRARY_PATH="$PWD/lib:$HOME/.local/blood/wgpu/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
-exec ./prototype/phonecam "$@"

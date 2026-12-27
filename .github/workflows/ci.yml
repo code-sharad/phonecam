@@ -1,0 +1,130 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  hygiene:
+    name: Repo Hygiene
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Run hygiene checks
+        run: ./scripts/check-repo.sh
+
+  python:
+    name: Python Workers
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: desktop
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install FFmpeg
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends ffmpeg
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+      - name: Run unit tests
+        run: python3 -B -m unittest -v test_capture test_companion
+
+  go-webrtc:
+    name: Go WebRTC Helper
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: desktop/native/webrtc
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: desktop/native/webrtc/go.mod
+          cache-dependency-path: desktop/native/webrtc/go.sum
+      - name: Test with race detector
+        run: go test -v -race ./...
+      - name: Build helper
+        run: go build -trimpath -ldflags="-s -w" -o ../phonecam-webrtc .
+
+  native-client:
+    name: Native scrcpy Client
+    runs-on: ubuntu-latest
+    container:
+      image: archlinux:base-devel
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install build dependencies
+        run: |
+          pacman -Sy --noconfirm --needed \
+            git meson ninja gcc pkgconf curl python sdl3 ffmpeg
+      - name: Build patched scrcpy v5.2 client
+        working-directory: desktop/native
+        run: ./build-client
+
+  desktop-ui:
+    name: Blood Desktop UI
+    runs-on: ubuntu-latest
+    container:
+      image: archlinux:base-devel
+    env:
+      BLOOD_VERSION: "0.0.24"
+      WGPU_VERSION: "v29.0.1.1"
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install build dependencies
+        run: |
+          pacman -Sy --noconfirm --needed \
+            git curl tar unzip clang python wayland libxcb libxkbcommon \
+            freetype2 harfbuzz fontconfig
+      - name: Install Blood and wgpu-native
+        run: |
+          mkdir -p "$HOME/.local/blood/$BLOOD_VERSION" /tmp/wgpu
+          curl -fsSL "https://github.com/anomalyco/blood/releases/download/v${BLOOD_VERSION}/blood-${BLOOD_VERSION}-linux-x86_64.tar.gz" \
+            | tar -xz -C "$HOME/.local/blood/$BLOOD_VERSION" --strip-components=1
+          curl -fsSL "https://github.com/gfx-rs/wgpu-native/releases/download/${WGPU_VERSION}/wgpu-linux-x86_64-release.zip" \
+            -o /tmp/wgpu.zip
+          unzip -q /tmp/wgpu.zip -d /tmp/wgpu
+          install -d /usr/local/include /usr/local/lib
+          cp -r /tmp/wgpu/include/* /usr/local/include/
+          cp -r /tmp/wgpu/lib/* /usr/local/lib/
+          ldconfig
+      - name: Check, test, and build Blood UI
+        env:
+          PHONECAM_IN_BUILD: "1"
+          BLOOD_CC: "${{ github.workspace }}/desktop/wgpu-cc"
+        run: ./desktop/build
+
+  android:
+    name: Android Companion
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: android
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+      - uses: gradle/actions/setup-gradle@v4
+      - name: Ensure Android SDK platform 35
+        run: |
+          yes | "${ANDROID_HOME}/cmdline-tools/latest/bin/sdkmanager" \
+            "platforms;android-35" "build-tools;35.0.0" > /dev/null
+      - name: Unit tests and debug APK
+        run: ./gradlew --no-daemon testDebugUnitTest assembleDebug
+      - name: Upload debug APK
+        uses: actions/upload-artifact@v4
+        with:
+          name: phonecam-companion-debug-apk
+          path: android/app/build/outputs/apk/debug/app-debug.apk
+          retention-days: 7

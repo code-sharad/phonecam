@@ -1,0 +1,52 @@
+#!/usr/bin/env bash
+set -euo pipefail
+cd "$(dirname "$0")"
+repo_root="$(cd .. && pwd)"
+
+DIST_DIR="${DIST_DIR:-$repo_root/dist}"
+WGPU_DIR="${WGPU_DIR:-$HOME/.local/blood/wgpu}"
+SCRCPY_DIR="${SCRCPY_DIR:-$HOME/.local/opt/scrcpy-linux-x86_64-v5.2}"
+ARCHIVE_NAME="${ARCHIVE_NAME:-PhoneCam-standalone-x86_64.tar.gz}"
+
+mkdir -p "$DIST_DIR"
+stage=$(mktemp -d "$DIST_DIR/stage.XXXXXXXX")
+trap 'rm -rf "$stage"' EXIT
+app="$stage/PhoneCam"
+
+[[ -x ui/phonecam ]] || {
+    echo "Build ui/phonecam first with ./desktop/build." >&2
+    exit 1
+}
+[[ -x native/phonecam-client ]] || {
+    echo "Build native/phonecam-client first with ./desktop/native/build-client." >&2
+    exit 1
+}
+[[ -f "$WGPU_DIR/lib/libwgpu_native.so" ]] || {
+    echo "Missing $WGPU_DIR/lib/libwgpu_native.so (set WGPU_DIR)." >&2
+    exit 1
+}
+[[ -d "$SCRCPY_DIR" ]] || {
+    echo "Missing $SCRCPY_DIR (set SCRCPY_DIR)." >&2
+    exit 1
+}
+
+mkdir -p "$app"/{lib,native,ui,tools,docs}
+cp run capture.py companion.py add-launcher README.md "$app/"
+cp "$repo_root/LICENSE" "$repo_root/NOTICE" "$app/"
+cp "$repo_root/docs/companion-protocol.md" "$app/docs/"
+cp ui/phonecam "$app/ui/"
+if [[ -f "$repo_root/android/app/build/outputs/apk/debug/app-debug.apk" ]]; then
+    mkdir -p "$app/android"
+    cp "$repo_root/android/app/build/outputs/apk/debug/app-debug.apk" "$app/android/phonecam-companion-debug.apk"
+fi
+cp native/phonecam-client native/scrcpy.png native/LICENSE native/NOTICE \
+    native/build-client native/monitor.h "$app/native/"
+if [[ -x native/phonecam-webrtc ]]; then
+    cp native/phonecam-webrtc "$app/native/"
+fi
+cp "$WGPU_DIR/lib/libwgpu_native.so" "$app/lib/"
+cp -a "$SCRCPY_DIR/." "$app/tools/"
+
+tar -czf "$DIST_DIR/$ARCHIVE_NAME" -C "$stage" PhoneCam
+(cd "$DIST_DIR" && sha256sum "$ARCHIVE_NAME" > "$ARCHIVE_NAME.sha256")
+echo "Created $DIST_DIR/$ARCHIVE_NAME"

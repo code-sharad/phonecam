@@ -1,0 +1,694 @@
+namespace phonecam
+
+fn color(rgb: u32) -> ui.Color { ui.Color.from_rgb(rgb, 1.0) }
+
+priv fn button(mut v: ui.View<Msg>, text: str, move msg: Msg, chosen: bool, enabled: bool) {
+    let st = v.style(ui.Style {
+        bg: .Some(color(if chosen { 0xd7b9aeu32 } else { 0x2a292du32 }))
+        hover_bg: .Some(color(if chosen { 0xe5cbbfu32 } else if enabled { 0x403d41u32 } else { 0x2a292du32 }))
+        color: .Some(color(if chosen { 0x1a1514u32 } else if enabled { 0xf6f1eeu32 } else { 0x969194u32 }))
+        font: ui.Font.aligned(14.0, ui.FACE_MEDIUM, .Center)
+        pad: ui.Insets.xy(6.0, 8.0), radius: 6.0
+    })
+    v.button_box(text, text, .Fill, .Fixed(36.0), st, if enabled { move msg } else { Msg.Ignore })
+}
+
+priv fn cancel_button(mut v: ui.View<Msg>, text: str, move msg: Msg) {
+    let st = v.style(ui.Style {
+        bg: .Some(color(0x3b2526u32))
+        hover_bg: .Some(color(0x4d3032u32))
+        color: .Some(color(0xffa39au32))
+        border_w: 1.0, border: .Some(color(0x633b3du32))
+        font: ui.Font.aligned(14.0, ui.FACE_MEDIUM, .Center)
+        pad: ui.Insets.xy(8.0, 8.0), radius: 6.0
+    })
+    v.button_box(text, text, .Fill, .Fixed(36.0), st, move msg)
+}
+
+priv fn tab_button(mut v: ui.View<Msg>, id: str, text: str, move msg: Msg, chosen: bool, enabled: bool, compact: bool) {
+    let st = v.style(ui.Style {
+        bg: .Some(color(if chosen { 0xd7b9aeu32 } else { 0x121214u32 }))
+        hover_bg: .Some(color(if chosen { 0xe5cbbfu32 } else if enabled { 0x2a292du32 } else { 0x121214u32 }))
+        color: .Some(color(if chosen { 0x1a1514u32 } else if enabled { 0xf6f1eeu32 } else { 0x736e71u32 }))
+        font: ui.Font.aligned(if compact { 12.0 } else { 13.0 }, if chosen { ui.FACE_SEMIBOLD } else { ui.FACE_MEDIUM }, .Center)
+        pad: ui.Insets.xy(if compact { 2.0 } else { 6.0 }, 6.0), radius: 6.0
+    })
+    v.button_box(id, text, .Fill, .Fixed(32.0), st, if enabled { move msg } else { Msg.Ignore })
+}
+
+fn fit_preview(stage_w: f32, stage_h: f32, landscape: bool) -> (f32, f32) {
+    let sw = std.num.max(0.0f32, stage_w)
+    let sh = std.num.max(0.0f32, stage_h)
+    let ratio = if landscape { 16.0f32 / 9.0f32 } else { 9.0f32 / 16.0f32 }
+    let w = sh * ratio
+    if w <= sw {
+        (w, sh)
+    } else {
+        (sw, std.num.min(sh, sw / ratio))
+    }
+}
+
+fn status_dot_color(link: Link, busy: bool) -> u32 {
+    if busy { return 0xecc177u32 }
+    match link {
+        .Ready => 0x8bdbb9u32
+        .Locked => 0xecc177u32
+        .Offline => 0xecc177u32
+        .Error => 0xff867cu32
+        .Multiple => 0xff867cu32
+        .Missing => 0x969194u32
+    }
+}
+
+fn conn_status_title(s: State) -> str {
+    match s.transport {
+        .Companion => match s.link {
+            .Ready => "Connected via Companion (mTLS)"
+            .Offline => if s.comp_paired { "Paired · waiting for phone" } else { "Not paired yet" }
+            .Missing => "Not paired yet"
+            .Locked => "Unlock phone to connect"
+            .Multiple => "Check Companion connection"
+            .Error => "Companion worker unavailable"
+        }
+        .Usb => match s.link {
+            .Ready => "Ready on USB"
+            .Locked => "Allow USB debugging on phone"
+            .Offline => "USB connection offline"
+            .Multiple => "Multiple USB phones connected"
+            .Error => "ADB unavailable"
+            .Missing => "No USB phone detected"
+        }
+        .Wifi => match s.link {
+            .Ready => "Connected via Wi-Fi"
+            .Locked => "Allow wireless debugging"
+            .Offline => "Wi-Fi debugging offline"
+            .Multiple => "Multiple Wi-Fi entries matched"
+            .Error => "ADB unavailable"
+            .Missing => "Not connected over Wi-Fi"
+        }
+    }
+}
+
+fn conn_status_subtitle(s: State) -> str {
+    match s.transport {
+        .Companion => {
+            if s.comp_paired {
+                if !s.comp_name.is_empty() && !s.comp_ip.is_empty() {
+                    "${s.comp_name}  ·  ${s.comp_ip}"
+                } else if !s.comp_name.is_empty() {
+                    "${s.comp_name}  ·  Auto-detect via Hotspot or mDNS"
+                } else if !s.comp_ip.is_empty() {
+                    "Last seen at ${s.comp_ip}"
+                } else {
+                    "Open PhoneCam Companion on your phone."
+                }
+            } else {
+                "Pair once using QR code or a 6-digit code."
+            }
+        }
+        .Usb => {
+            if s.link == .Ready {
+                "One authorized Android phone detected."
+            } else {
+                guidance(.Usb, s.link)
+            }
+        }
+        .Wifi => {
+            if !s.active_wifi.is_empty() {
+                "Active endpoint: ${s.active_wifi}"
+            } else if !s.last_wifi.is_empty() {
+                "Last used: ${s.last_wifi}"
+            } else {
+                "Pair once, then connect on the Wireless debugging port."
+            }
+        }
+    }
+}
+fn muted_text(mut v: ui.View<Msg>) -> ui.StyleId {
+    v.style(ui.Style { color: .Some(color(0xbcb6b7)), font: ui.Font.sized(13.0, 0) })
+}
+
+fn vcam_tip_text(vcam_dev: str, rotation: u64, mode: Mode) -> str {
+    if vcam_dev.is_empty() {
+        "Driver not loaded. Run: sudo modprobe v4l2loopback video_nr=2 card_label=\"PhoneCam\" exclusive_caps=1"
+    } else if rotation % 180 != 0 {
+        "Use 0° landscape for Google Meet / Zoom."
+    } else if mode == .Preview || mode == .Record {
+        "Streaming to PhoneCam ($vcam_dev) · Select it in Meet / Zoom."
+    } else {
+        "Ready ($vcam_dev) · Start Preview to use in Meet / Zoom."
+    }
+}
+
+fn monitor_panel(s: State, mut v: ui.View<Msg>, width: f32) {
+    let muted = muted_text(mut v)
+    let label = v.style(ui.Style { font: ui.Font.sized(15.0, ui.FACE_MEDIUM) })
+    let row = ui.Box { gap: 8.0, align: .Center }
+    let panel = v.style(ui.Style { bg: .Some(color(0x1d1c1f)), pad: ui.Insets.all(16.0), radius: 10.0 })
+    let edit = editable(s)
+    let left = ui.Sizing.Fixed(if width < 420.0 { 88.0 } else { 104.0 })
+    let meter_width = if width < 420.0 { 4.0 } else { 6.0 }
+    let gap = if width < 420.0 { 2.0 } else { 4.0 }
+    v.col("controls", ui.Box { style: panel, gap: 12.0 }) { mut v =>
+        v.row("view", row) { mut v =>
+            v.text_box("where", "Preview", left, .Hug, label)
+            button(mut v, "In app", .View(true), s.embedded, edit)
+            button(mut v, "Separate", .View(false), !s.embedded, edit)
+        }
+        v.row("webcam", row) { mut v =>
+            v.text_box("vcam_label", "Webcam", left, .Hug, label)
+            button(mut v, "Off", .Webcam(false), !s.vcam, edit)
+            button(mut v, "Meet / Zoom", .Webcam(true), s.vcam, edit)
+        }
+        if s.vcam {
+            let vcam_style = if s.vcam_dev.is_empty() {
+                v.style(ui.Style { color: .Some(color(0xecc177)), font: ui.Font.sized(12.0, 0) })
+            } else {
+                muted
+            }
+            v.text_box("vcam_tip", vcam_tip_text(s.vcam_dev, s.rotation, s.mode), .Fill, .Hug, vcam_style)
+        }
+        v.row("lens", row) { mut v =>
+            v.text_box("camera", "Camera", left, .Hug, label)
+            button(mut v, "Rear", .Lens(false), !s.front, edit)
+            button(mut v, "Front", .Lens(true), s.front, edit)
+        }
+        v.row("angle", row) { mut v =>
+            v.text_box("rotation", "Rotate", left, .Hug, label)
+            for i in 0..4u64 {
+                let angle = i * 90
+                button(mut v, "${angle}°", .Rotate(angle), s.rotation == angle, edit)
+            }
+        }
+        v.row("resolution", row) { mut v =>
+            v.text_box("quality", "Resolution", left, .Hug, label)
+            button(mut v, "720p", .Quality(720), s.quality == 720, edit)
+            button(mut v, "1080p", .Quality(1080), s.quality == 1080, edit)
+        }
+        v.row("bitrate", row) { mut v =>
+            v.text_box("rate", "Max Mbps", left, .Hug, label)
+            button(mut v, "4", .Bitrate(4), s.bitrate == 4, edit)
+            button(mut v, "8", .Bitrate(8), s.bitrate == 8, edit)
+            button(mut v, "12", .Bitrate(12), s.bitrate == 12, edit)
+            button(mut v, "16", .Bitrate(16), s.bitrate == 16, edit)
+            button(mut v, "24", .Bitrate(24), s.bitrate == 24, edit)
+        }
+        ui.kit.divider_h(mut v, "split", .Dark)
+        v.row("input", row) { mut v =>
+            v.text_box("mic", "Microphone", left, .Hug, label)
+            button(mut v, "Phone", .Mic(true), s.phone, edit)
+            button(mut v, "Laptop", .Mic(false), !s.phone, edit)
+        }
+        v.row("meter", ui.Box { gap: gap, align: .Center }) { mut v =>
+            for i in 0..20u64 {
+                let lit = s.metering && s.level > i * 3
+                let rgb = if !lit { 0x4a464cu32 } else if i >= 18 { 0xff867cu32 }
+                    else if i >= 16 { 0xecc177u32 } else { 0x8bdbb9u32 }
+                let bar = v.style(ui.Style { bg: .Some(color(rgb)), radius: 2.0 })
+                v.rect("bar$i", ui.Box { style: bar, w: .Fixed(meter_width), h: .Fixed(13.0) })
+            }
+            let db = if !s.metering { "— dBFS" } else if s.level == 60 { "0 dBFS" }
+                else if s.level == 0 { "≤ -60 dBFS" } else { "-${60u64 - s.level} dBFS" }
+            v.text_box("db", db, .Fixed(78.0), .Hug, muted)
+        }
+        v.row("monitor", row) { mut v =>
+            v.text_box("live", "Preview mic", left, .Hug, label)
+            button(mut v, "Off", .MonitorMic(.Off), s.monitor == .Off, edit)
+            button(mut v, "Meter", .MonitorMic(.Meter), s.monitor == .Meter, edit)
+            button(mut v, "Listen", .MonitorMic(.Listen), s.monitor == .Listen, edit)
+        }
+        v.row("check", row) { mut v =>
+            v.text("tip", if s.mode == .Record { "Recording with mic · playback off" }
+                else { "Use headphones to listen live." }, muted)
+            v.space()
+            v.row("test", ui.Box { w: .Fixed(102.0) }) { mut v =>
+                button(mut v, "Test mic", .Start(.Test), false, edit && (s.link == .Ready || !s.phone))
+            }
+        }
+    }
+}
+
+fn action_msg(s: State) -> Msg {
+    if s.mode == .Test { Msg.Start(.Test) }
+    else if s.link != .Ready && s.mode != .Record { Msg.Refresh }
+    else { Msg.Start(.Record) }
+}
+
+fn camera_panel(s: State, mut v: ui.View<Msg>, width: f32, stage_h: f32, gap: f32, wide_controls: bool) {
+    let muted = v.style(ui.Style { color: .Some(color(0xbcb6b7)), font: ui.Font.sized(13.0, 0) })
+    let label = v.style(ui.Style { font: ui.Font.sized(15.0, ui.FACE_MEDIUM) })
+    let screen = v.style(ui.Style { bg: .Some(color(0x09090a)), radius: 10.0 })
+    let ready = s.link == .Ready
+    let active = s.mode == .Record
+    let testing = s.mode == .Test
+    let preview = s.mode == .Preview
+    let edit = editable(s)
+    let status = v.style(ui.Style {
+        color: .Some(color(if active || s.failed { 0xff998fu32 } else { 0xe8dcdbu32 }))
+        font: ui.Font.sized(14.0, ui.FACE_MEDIUM)
+    })
+    let action = v.style(ui.Style {
+        bg: .Some(color(if s.stopping { 0x827a7au32 } else if active { 0xff998fu32 } else { 0xefd0c3u32 }))
+        hover_bg: .Some(color(if active { 0xffb5a9u32 } else { 0xffe1d5u32 }))
+        color: .Some(color(0x241a19)), font: ui.Font.aligned(16.0, ui.FACE_SEMIBOLD, .Center)
+        pad: ui.Insets.xy(12.0, 12.0), radius: 8.0
+    })
+    let main = action_msg(s)
+    let row = ui.Box { gap: 8.0, align: .Center }
+    let landscape = s.rotation % 180 == 0
+    let h = stage_h
+    let preview_width = if wide_controls { 200.0 } else { 152.0 }
+    let (frame_w, frame_h) = fit_preview(width, h, landscape)
+    v.col("camera_view", ui.Box { w: .Fixed(width), gap: gap }) { mut v =>
+        v.col("screen", ui.Box { w: .Fill, h: .Fixed(h), style: screen, align: .Center, justify: .Center, gap: 10.0 }) { mut v =>
+            if !s.image.is_none() && !s.stopping {
+                v.image("frame", ui.Size { w: frame_w, h: frame_h }, s.image)
+            } else {
+                let hint = if testing { "Microphone test" } else if s.stopping { "Finishing…" }
+                    else if active || preview { if s.embedded { "Starting camera…" } else { "Camera in separate window" } }
+                    else if s.embedded { "Camera preview" } else { "Preview in separate window" }
+                v.text("hint", hint, label)
+                if s.mode == .Idle {
+                    let lens = if s.front { "Front" } else { "Rear" }
+                    v.text("details", "$lens   /   ${s.quality}p   /   30 fps   /   up to ${s.bitrate} Mbps", muted)
+                }
+            }
+        }
+        if (active || preview) && !s.link_stats.is_empty() && !s.stopping {
+            v.text("link_stats", s.link_stats, muted)
+        }
+        v.row("feedback", ui.Box { w: .Fill, h: .Hug, align: .Center, gap: 8.0 }) { mut v =>
+            let shape = if landscape { "Landscape" } else { "Portrait" }
+            let mic = if s.phone { "Phone mic" } else { "Laptop mic" }
+            let note = if s.notice.is_empty() {
+                "$shape  ·  ${s.quality}p  ·  $mic"
+            } else {
+                s.notice.clone()
+            }
+            v.text_box("note", note, .Fill, .Hug, status)
+            if s.mode != .Idle { v.text_box("clock", s.clock, .Hug, .Hug, label) }
+        }
+        v.row("actions", ui.Box {
+            h: .Fixed(48.0), align: .Center,
+            gap: if wide_controls { 12.0 } else { 8.0 },
+            justify: if wide_controls { .Center } else { .Start },
+        }) { mut v =>
+            let text = if s.stopping { "Finishing…" } else if active { "Stop & save" }
+                else if testing { "Stop mic test" } else if !ready { "Check connection" } else { "Record" }
+            if wide_controls {
+                if !active && !testing {
+                    v.row("preview", ui.Box { w: .Fixed(preview_width) }) { mut v =>
+                        button(mut v, if preview { "Close preview" } else { "Preview" },
+                               .Start(.Preview), false, ready && edit)
+                    }
+                } else {
+                    v.rect("preview_slot", ui.Box { w: .Fixed(preview_width), h: .Fixed(1.0) })
+                }
+                v.row("record_slot", ui.Box { w: .Fixed(320.0), h: .Fixed(48.0) }) { mut v =>
+                    v.button_box("record", text, .Fill, .Fixed(48.0), action, main)
+                }
+            } else {
+                if !active && !testing {
+                    v.row("preview", ui.Box { w: .Fixed(preview_width) }) { mut v =>
+                        button(mut v, if preview { "Close preview" } else { "Preview" },
+                               .Start(.Preview), false, ready && edit)
+                    }
+                }
+                v.button_box("record", text, .Fill, .Fixed(48.0), action, main)
+            }
+        }
+        v.row("files", row) { mut v =>
+            v.text("path", "~/Videos/PhoneCam", muted)
+            v.space()
+            v.row("open", ui.Box { w: .Fixed(preview_width) }) { mut v =>
+                button(mut v, "Open folder", .Folder, false, true)
+            }
+        }
+    }
+}
+
+fn conn_sheet(s: State, mut v: ui.View<Msg>, vw: f32, vh: f32) {
+    let busy = s.conn_op != .None
+    let qr_active = s.conn_op == .CompPairQr
+    let idle = s.mode == .Idle && !busy
+    let can_switch_tab = s.mode == .Idle && (!busy || qr_active)
+    let panel_w = std.num.min(520.0f32, std.num.max(260.0f32, vw - 32.0))
+    let compact = panel_w < 340.0
+    let outer_pad = if compact { 12.0 } else { 18.0 }
+    let panel_h = std.num.max(220.0f32, vh - 32.0)
+    let scroll_max_h = std.num.max(100.0f32, panel_h - (154.0 + outer_pad * 2.0))
+
+    let backdrop = v.style(ui.Style {
+        overlay: true, blocks_input: true,
+        bg: .Some(ui.Color.with_alpha(color(0x000000), 0.62))
+    })
+    let panel_style = v.style(ui.Style {
+        bg: .Some(color(0x1d1c1f)), pad: ui.Insets.all(outer_pad), radius: 14.0,
+        border_w: 1.0, border: .Some(color(0x3a373d))
+    })
+    let tab_track = v.style(ui.Style {
+        bg: .Some(color(0x121214)), pad: ui.Insets.all(4.0), radius: 9.0,
+        border_w: 1.0, border: .Some(color(0x2e2c32))
+    })
+    let card_style = v.style(ui.Style {
+        bg: .Some(color(0x121214)), pad: ui.Insets.all(if compact { 11.0 } else { 14.0 }), radius: 10.0,
+        border_w: 1.0, border: .Some(color(0x2e2c32))
+    })
+    let info_strip = v.style(ui.Style {
+        bg: .Some(color(0x17171b)), pad: ui.Insets.xy(10.0, 8.0), radius: 8.0,
+        border_w: 1.0, border: .Some(color(0x2e2c32))
+    })
+    let field_style = v.style(ui.Style {
+        bg: .Some(color(0x1d1c1f)), border_w: 1.0, border: .Some(color(0x4a464c)),
+        radius: 6.0, pad: ui.Insets.xy(8.0, 4.0), color: .Some(color(0xf6f1ee)),
+        caret_ink: .Some(color(0xefd0c3)), font: ui.Font.sized(13.0, 0)
+    })
+    let spec = ui.FieldSpec { w: .Fill, h: .Fixed(34.0), style: field_style }
+    let muted = muted_text(mut v)
+    let card_title = v.style(ui.Style { font: ui.Font.sized(14.0, ui.FACE_SEMIBOLD) })
+    let small = v.style(ui.Style { color: .Some(color(0x9e989b)), font: ui.Font.sized(12.0, 0) })
+    let title = v.style(ui.Style { font: ui.Font.sized(18.0, ui.FACE_SEMIBOLD) })
+    let status_title_style = v.style(ui.Style {
+        color: .Some(color(0xf6f1ee)), font: ui.Font.sized(14.0, ui.FACE_SEMIBOLD)
+    })
+    let notice_style = v.style(ui.Style {
+        color: .Some(color(if busy { 0xecc177u32 } else { 0xe8dcdbu32 })),
+        font: ui.Font.sized(13.0, ui.FACE_MEDIUM)
+    })
+    let sep_line = v.style(ui.Style { bg: .Some(color(0x2e2c32)) })
+    let dot_style = v.style(ui.Style { bg: .Some(color(status_dot_color(s.link, busy))), radius: 4.0 })
+    let row = ui.Box { w: .Fill, gap: 8.0, align: .Center }
+    let qr_dim = std.num.min(240.0f32, std.num.max(140.0f32, panel_w - outer_pad * 2.0 - 60.0))
+
+    v.col("sheet_backdrop", ui.Box { w: .Fill, h: .Fill, style: backdrop, align: .Center, justify: .Center }) { mut v =>
+        v.key(.Escape, ui.Mods {}, .CloseConn)
+        v.col("conn_panel", ui.Box { w: .Fixed(panel_w), style: panel_style, gap: 12.0 }) { mut v =>
+            v.row("conn_title_row", row) { mut v =>
+                v.text("conn_title", "Phone connection", title)
+                v.space()
+                v.row("conn_close_slot", ui.Box { w: .Fixed(72.0) }) { mut v =>
+                    button(mut v, "Close", .CloseConn, false, true)
+                }
+            }
+            v.row("transport_tabs", ui.Box { w: .Fill, style: tab_track, gap: 4.0, align: .Center }) { mut v =>
+                tab_button(mut v, "tab_usb", "USB", .TransportSel(.Usb), s.transport == .Usb, can_switch_tab, compact)
+                tab_button(mut v, "tab_companion", "Companion", .TransportSel(.Companion), s.transport == .Companion, can_switch_tab, compact)
+                tab_button(mut v, "tab_wifi", "Wi-Fi", .TransportSel(.Wifi), s.transport == .Wifi, can_switch_tab, compact)
+            }
+            v.scroll("conn_scroll", ui.Box { w: .Fill, h: .Hug, max_h: scroll_max_h }) { mut v =>
+                v.col("conn_body", ui.Box { w: .Fill, gap: 12.0 }) { mut v =>
+                    v.col("status_card", ui.Box { w: .Fill, style: card_style, gap: 6.0 }) { mut v =>
+                        v.row("status_head", ui.Box { w: .Fill, gap: 8.0, align: .Center }) { mut v =>
+                            v.rect("status_dot", ui.Box { w: .Fixed(8.0), h: .Fixed(8.0), style: dot_style })
+                            v.text_box("status_title", conn_status_title(s), .Fill, .Hug, status_title_style)
+                        }
+                        v.text_box("status_sub", conn_status_subtitle(s), .Fill, .Hug, muted)
+                        if busy || !s.conn_notice.is_empty() {
+                            v.rect("status_sep", ui.Box { w: .Fill, h: .Fixed(1.0), style: sep_line })
+                            let note_text = if !s.conn_notice.is_empty() { s.conn_notice.clone() } else { "Working…".clone() }
+                            v.text_box("conn_notice", note_text, .Fill, .Hug, notice_style)
+                        }
+                    }
+                    if s.transport == .Companion {
+                        v.col("comp_conn_card", ui.Box { w: .Fill, style: card_style, gap: 10.0 }) { mut v =>
+                            v.text("comp_conn_h", "Connection", card_title)
+                            v.text_box("comp_addr_label", "Phone address (optional)", .Fill, .Hug, small)
+                            v.field("comp_addr_f", "Leave blank for Hotspot/mDNS auto-detect", s.comp_addr, spec, |move value| Msg.CompAddr(move value))
+                            v.row("comp_actions", row) { mut v =>
+                                button(mut v, "Auto-connect", .CompProbeMsg, s.comp_paired && s.link != .Ready && idle, idle && s.comp_paired)
+                                if s.comp_paired {
+                                    button(mut v, "Unpair", .CompUnpairMsg, false, idle)
+                                }
+                            }
+                        }
+                        v.col("comp_pair_card", ui.Box { w: .Fill, style: card_style, gap: 10.0 }) { mut v =>
+                            v.text("comp_pair_h", "Pair phone", card_title)
+                            v.text_box("comp_pair_steps", "Tap Pair laptop in PhoneCam Companion to pin both devices over encrypted mTLS.", .Fill, .Hug, muted)
+                            v.row("comp_qr_row", row) { mut v =>
+                                if qr_active {
+                                    cancel_button(mut v, "Cancel QR", .CancelQr)
+                                } else {
+                                    button(mut v, "Show QR code", .CompPairQrMsg, false, idle)
+                                }
+                            }
+                            if !s.qr_image.is_none() {
+                                let qr_pad = v.style(ui.Style { bg: .Some(color(0xffffff)), pad: ui.Insets.all(14.0), radius: 10.0 })
+                                v.col("qr_box", ui.Box { w: .Fill, align: .Center, justify: .Center }) { mut v =>
+                                    v.col("qr_frame", ui.Box { w: .Hug, h: .Hug, style: qr_pad, align: .Center, justify: .Center }) { mut v =>
+                                        v.image("qr_img", ui.Size { w: qr_dim, h: qr_dim }, s.qr_image)
+                                    }
+                                }
+                            }
+                            v.row("comp_or_row", ui.Box { w: .Fill, gap: 8.0, align: .Center }) { mut v =>
+                                v.rect("or_left", ui.Box { w: .Fill, h: .Fixed(1.0), style: sep_line })
+                                v.text_box("or_text", "or enter 6-digit code", .Hug, .Hug, small)
+                                v.rect("or_right", ui.Box { w: .Fill, h: .Fixed(1.0), style: sep_line })
+                            }
+                            v.field("comp_code_f", "6-digit code", s.comp_code, spec, |move value| Msg.CompCode(move value))
+                            v.row("comp_code_row", row) { mut v =>
+                                button(mut v, "Pair with code", .CompPairCodeMsg, false, idle)
+                            }
+                        }
+                    } else if s.transport == .Wifi {
+                        v.col("wifi_note", ui.Box { w: .Fill, style: info_strip }) { mut v =>
+                            v.text_box("wifi_note_t", "Requires both devices on a Wi-Fi router (not Hotspot alone).", .Fill, .Hug, small)
+                        }
+                        v.col("wifi_pair_card", ui.Box { w: .Fill, style: card_style, gap: 10.0 }) { mut v =>
+                            v.text("pair_heading", "Pair once", card_title)
+                            v.text_box("pair_steps", "Settings → Developer options → Wireless debugging → Pair device with pairing code.", .Fill, .Hug, muted)
+                            v.text_box("pair_addr_label", "Pairing address", .Fill, .Hug, small)
+                            v.field("pair_addr_f", "192.168.1.5:37000", s.pair_addr, spec, |move value| Msg.PairAddr(move value))
+                            v.text_box("pair_code_label", "6-digit pairing code", .Fill, .Hug, small)
+                            v.field("pair_code_f", "6-digit code", s.pair_code, spec, |move value| Msg.PairCode(move value))
+                            v.row("pair_row", row) { mut v =>
+                                button(mut v, "Pair", .PairMsg, false, idle)
+                            }
+                        }
+                        v.col("wifi_conn_card", ui.Box { w: .Fill, style: card_style, gap: 10.0 }) { mut v =>
+                            v.text("connect_heading", "Connect", card_title)
+                            v.text_box("connect_steps", "Enter the IP:port shown on Wireless debugging (different port from pairing).", .Fill, .Hug, muted)
+                            v.text_box("connect_addr_label", "Wi-Fi address", .Fill, .Hug, small)
+                            v.field("connect_addr_f", "192.168.1.5:37001", s.connect_addr, spec, |move value| Msg.ConnectAddr(move value))
+                            v.row("connect_row", row) { mut v =>
+                                button(mut v, "Connect", .ConnectMsg, false, idle)
+                                if !s.active_wifi.is_empty() {
+                                    button(mut v, "Disconnect", .DisconnectMsg, false, idle)
+                                }
+                            }
+                            v.row("scan_row", row) { mut v =>
+                                button(mut v, "Find addresses", .ScanMsg, false, idle)
+                            }
+                            for i in 0..s.pair_hints.len() {
+                                let addr = s.pair_hints[i].clone()
+                                v.row("pair_hint_row$i", row) { mut v =>
+                                    v.text_box("pair_hint_text$i", "Pair: ${addr}", .Fill, .Hug, muted)
+                                    v.row("pair_hint_use$i", ui.Box { w: .Fixed(72.0) }) { mut v =>
+                                        button(mut v, "Use", .SuggestPair(addr.clone()), false, idle)
+                                    }
+                                }
+                            }
+                            for i in 0..s.connect_hints.len() {
+                                let addr = s.connect_hints[i].clone()
+                                v.row("connect_hint_row$i", row) { mut v =>
+                                    v.text_box("connect_hint_text$i", "Connect: ${addr}", .Fill, .Hug, muted)
+                                    v.row("connect_hint_use$i", ui.Box { w: .Fixed(72.0) }) { mut v =>
+                                        button(mut v, "Use", .SuggestConnect(addr.clone()), false, idle)
+                                    }
+                                }
+                            }
+                        }
+                    } else {
+                        v.col("usb_card", ui.Box { w: .Fill, style: card_style, gap: 10.0 }) { mut v =>
+                            v.text("usb_h", "USB setup", card_title)
+                            v.text_box("usb_steps", "1. Connect your unlocked phone with a USB data cable.\n2. Allow USB debugging for this laptop when prompted.", .Fill, .Hug, muted)
+                            v.row("usb_row", row) { mut v =>
+                                button(mut v, "Check connection", .Refresh, false, idle)
+                            }
+                        }
+                    }
+                }
+            }
+            v.row("conn_done_row", row) { mut v =>
+                button(mut v, "Done", .CloseConn, false, true)
+            }
+        }
+    }
+}
+
+fn draw(s: State, mut v: ui.View<Msg>) {
+    let background = v.style(ui.Style { bg: .Some(color(0x121214)) })
+    let muted = muted_text(mut v)
+    let vw = v.width()
+    let vh = v.height()
+    // Cap the workspace width on large displays, leaving the extra space as margins.
+    let gutter = if vw >= 500.0 { 20.0 } else { 12.0 }
+    let width = std.num.max(200.0f32, std.num.min(1600.0f32, vw - gutter * 2.0))
+    let wide = width >= 840.0
+    let large = width >= 1200.0
+    let side_w = if large { 460.0 } else if width >= 1000.0 { 440.0 } else { 420.0 }
+    let column_gap = if large { 24.0 } else { 20.0 }
+    let panel_gap = if large { 16.0 } else { 14.0 }
+    let section_gap = if large { 20.0 } else { 16.0 }
+    let camera_w = if wide { width - column_gap - side_w } else { width }
+    let show_keys = width >= 410.0
+    let help_row = width <= 470.0 && s.link != .Ready
+    let header_h = if large { 34.0 } else { 32.0 }
+    let key_h = 20.0
+    let camera_chrome = 22.0 + 48.0 + 36.0 + panel_gap * 3.0
+    let natural_stage = camera_w * 0.5625
+    let help_extra = if help_row { 18.0 + section_gap } else { 0.0 }
+    let keys_extra = if show_keys { key_h + section_gap } else { 0.0 }
+    // Use spare height for the preview, but keep the whole layout scrollable in short windows.
+    let other_h = header_h + section_gap + help_extra + keys_extra + 40.0
+    let max_stage = std.num.max(180.0f32, vh - other_h - camera_chrome)
+    let stage_h = if wide { std.num.min(natural_stage, max_stage) } else { natural_stage }
+    let camera_h = stage_h + camera_chrome
+    let body_h = if wide { std.num.max(camera_h, 445.0f32) } else { camera_h + section_gap + 445.0f32 }
+    let content_h = header_h + section_gap + help_extra + body_h + keys_extra
+    // Center vertically when everything fits; taller content starts at the top and scrolls.
+    let edge = std.num.max(20.0f32, (vh - content_h) * 0.5)
+    let heading = v.style(ui.Style { font: ui.Font.sized(if large { 26.0 } else { 24.0 }, ui.FACE_SEMIBOLD) })
+    let key = ui.Mods {}
+    v.stack("root_stack", ui.Box { w: .Fill, h: .Fill, style: background }) { mut v =>
+        v.scroll("scroll", ui.Box { h: .Fill }) { mut v =>
+            if !s.sheet {
+                v.key(.Escape, key, if s.mode == .Idle { Msg.Quit } else { Msg.Start(s.mode) })
+                v.key(.Char { ch: 113u32 }, key, .Quit)
+                v.key(.Char { ch: 102u32 }, key, .Lens(!s.front))
+                v.key(.Char { ch: 114u32 }, key, .Rotate((s.rotation + 90) % 360))
+                v.key(.Char { ch: 112u32 }, key, .Start(.Preview))
+                v.key(.Char { ch: 116u32 }, key, .Start(.Test))
+                v.key(.Char { ch: 109u32 }, key, .MonitorMic(next_monitor(s.monitor)))
+                v.key(.Char { ch: 118u32 }, key, .View(!s.embedded))
+                v.key(.Space, key, action_msg(s))
+            }
+            v.col("frame", ui.Box { w: .Fill, h: .Hug, align: .Center, gap: 0.0 }) { mut v =>
+                v.col("page", ui.Box { w: .Fixed(width), h: .Hug, gap: 0.0 }) { mut v =>
+                    v.rect("top_gap", ui.Box { w: .Fill, h: .Fixed(edge) })
+                    v.col("content", ui.Box { w: .Fill, h: .Hug, gap: section_gap }) { mut v =>
+                        v.row("top", ui.Box { h: .Fixed(header_h), align: .Center, gap: 16.0 }) { mut v =>
+                            v.text("heading", "PhoneCam", heading)
+                            if width > 700.0 { v.text("format", "${s.quality}p   /   30 fps   /   up to ${s.bitrate} Mbps   /   MP4", muted) }
+                            v.space()
+                            if width > 470.0 || s.link == .Ready {
+                                let conn_enabled = s.mode == .Idle
+                                let chip_st = v.style(ui.Style {
+                                    bg: .Some(color(if conn_enabled { 0x2a292du32 } else { 0x1b1a1du32 }))
+                                    hover_bg: .Some(color(if conn_enabled { 0x403d41u32 } else { 0x1b1a1du32 }))
+                                    border_w: 1.0, border: .Some(color(if conn_enabled { 0x3e3b42u32 } else { 0x26242au32 }))
+                                    pad: ui.Insets.xy(10.0, 6.0), radius: 7.0
+                                })
+                                let chip_txt = v.style(ui.Style {
+                                    color: .Some(color(if conn_enabled { 0xf6f1eeu32 } else { 0x736e71u32 }))
+                                    font: ui.Font.sized(13.0, ui.FACE_MEDIUM)
+                                })
+                                let dot_rgb = if conn_enabled { status_dot_color(s.link, s.conn_op != .None) } else { 0x5c575au32 }
+                                let dot_st = v.style(ui.Style { bg: .Some(color(dot_rgb)), radius: 4.0 })
+                                let chip = match s.transport {
+                                    .Companion => if s.link == .Ready { "Companion · Connected" } else { "Companion · Connect" }
+                                    .Wifi => if s.link == .Ready { "Wi-Fi · Connected" } else { "Wi-Fi · Connect" }
+                                    .Usb => if s.link == .Ready { "USB · Connected" } else { "USB · Connect" }
+                                }
+                                v.row("conn_chip", ui.Box { h: .Fixed(32.0), style: chip_st, align: .Center, gap: 7.0 }) { mut v =>
+                                    v.rect("conn_dot", ui.Box { w: .Fixed(8.0), h: .Fixed(8.0), style: dot_st })
+                                    v.text("conn_chip_label", chip, chip_txt)
+                                    if conn_enabled { v.on_click(.OpenConn) }
+                                }
+                            }
+                        }
+                        if help_row {
+                            v.row("help_row", ui.Box { align: .Center, gap: 0.0 }) { mut v =>
+                                v.text("help", guidance(s.transport, s.link), muted)
+                                v.on_click(.OpenConn)
+                            }
+                        }
+                        if wide {
+                            v.row("body", ui.Box { gap: column_gap }) { mut v =>
+                                camera_panel(s, mut v, camera_w, stage_h, panel_gap, camera_w >= 700.0)
+                                monitor_panel(s, mut v, side_w)
+                            }
+                        } else {
+                            camera_panel(s, mut v, width, stage_h, panel_gap, width >= 700.0)
+                            monitor_panel(s, mut v, width)
+                        }
+                        if show_keys {
+                            v.row("keys_row", ui.Box { h: .Fixed(key_h), align: .Center, gap: 0.0 }) { mut v =>
+                                let keys = if width >= 720.0 {
+                                    "Space   Record / stop       P   Preview       R   Rotate       F   Flip       M   Mic       V   View"
+                                } else {
+                                    "Space   Record / stop       P   Preview       R   Rotate       F   Flip"
+                                }
+                                v.text("keys", keys, muted)
+                            }
+                        }
+                    }
+                    v.rect("bottom_gap", ui.Box { w: .Fill, h: .Fixed(edge) })
+                }
+            }
+        }
+        if s.sheet { conn_sheet(s, mut v, vw, vh) }
+    }
+}
+
+test "fit_preview preserves aspect ratio and clamps within stage bounds" {
+    let eps = 0.01f32
+    let (w1, h1) = fit_preview(1200.0, 500.0, true)
+    assert w1 <= 1200.0 && h1 <= 500.0
+    assert h1 == 500.0
+    assert w1 / h1 - 16.0 / 9.0 < eps && 16.0 / 9.0 - w1 / h1 < eps
+
+    let (w2, h2) = fit_preview(400.0, 600.0, true)
+    assert w2 <= 400.0 && h2 <= 600.0
+    assert w2 == 400.0
+    assert w2 / h2 - 16.0 / 9.0 < eps && 16.0 / 9.0 - w2 / h2 < eps
+
+    let (w3, h3) = fit_preview(600.0, 400.0, false)
+    assert w3 <= 600.0 && h3 <= 400.0
+    assert h3 == 400.0
+    assert w3 / h3 - 9.0 / 16.0 < eps && 9.0 / 16.0 - w3 / h3 < eps
+
+    let (w4, h4) = fit_preview(200.0, 800.0, false)
+    assert w4 <= 200.0 && h4 <= 800.0
+    assert w4 == 200.0
+    assert w4 / h4 - 9.0 / 16.0 < eps && 9.0 / 16.0 - w4 / h4 < eps
+
+    let (w5, h5) = fit_preview(1600.0, 900.0, true)
+    assert w5 <= 1600.0 && h5 <= 900.0 && w5 > 1599.9 && h5 > 899.9
+
+    let (w6, h6) = fit_preview(500.0, 500.0, false)
+    assert w6 <= 500.0 && h6 <= 500.0 && h6 == 500.0
+    assert w6 / h6 - 9.0 / 16.0 < eps && 9.0 / 16.0 - w6 / h6 < eps
+
+    let (w0, h0) = fit_preview(0.0, 0.0, true)
+    assert w0 == 0.0 && h0 == 0.0
+}
+
+test "connection status helpers map states cleanly" {
+    assert status_dot_color(.Ready, false) == 0x8bdbb9u32
+    assert status_dot_color(.Ready, true) == 0xecc177u32
+    assert status_dot_color(.Offline, false) == 0xecc177u32
+    assert status_dot_color(.Error, false) == 0xff867cu32
+    assert status_dot_color(.Multiple, false) == 0xff867cu32
+    assert status_dot_color(.Missing, false) == 0x969194u32
+
+    let s = State { link: .Ready, transport: .Companion, comp_paired: true, comp_name: "Pixel", comp_ip: "10.0.0.2" }
+    assert conn_status_title(s) == "Connected via Companion (mTLS)"
+    assert conn_status_subtitle(s) == "Pixel  ·  10.0.0.2"
+
+    let wait = State { link: .Offline, transport: .Companion, comp_paired: true }
+    assert conn_status_title(wait) == "Paired · waiting for phone"
+
+    let usb = State { link: .Ready, transport: .Usb }
+    assert conn_status_title(usb) == "Ready on USB"
+
+    let unpaired = State { link: .Missing, transport: .Companion }
+    assert conn_status_title(unpaired) == "Not paired yet"
+}
+
+test "vcam_tip_text reports driver state, orientation, and streaming state" {
+    assert vcam_tip_text("", 0, .Idle).contains("sudo modprobe v4l2loopback")
+    assert vcam_tip_text("/dev/video2", 90, .Preview) == "Use 0° landscape for Google Meet / Zoom."
+    assert vcam_tip_text("/dev/video2", 0, .Idle) == "Ready (/dev/video2) · Start Preview to use in Meet / Zoom."
+    assert vcam_tip_text("/dev/video2", 0, .Preview) == "Streaming to PhoneCam (/dev/video2) · Select it in Meet / Zoom."
+    assert vcam_tip_text("/dev/video2", 0, .Record) == "Streaming to PhoneCam (/dev/video2) · Select it in Meet / Zoom."
+}

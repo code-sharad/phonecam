@@ -1,0 +1,9 @@
+#!/usr/bin/env bash
+set -euo pipefail
+cd "$(dirname "$0")"
+SCRCPY_DIR="${SCRCPY_DIR:-$HOME/.local/opt/scrcpy-linux-x86_64-v5.2}"
+WGPU_DIR="${WGPU_DIR:-$HOME/.local/blood/wgpu}"
+export PATH="$PWD/tools:$SCRCPY_DIR:$PATH"
+export ADB="${ADB:-$(command -v adb || true)}"
+export LD_LIBRARY_PATH="$PWD/lib:$WGPU_DIR/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
+exec ./ui/phonecam "$@"

@@ -1,0 +1,167 @@
+name: Release
+
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  go-webrtc:
+    name: Build Go WebRTC Helper
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: desktop/native/webrtc
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: desktop/native/webrtc/go.mod
+          cache-dependency-path: desktop/native/webrtc/go.sum
+      - name: Test and build helper
+        run: |
+          go test -race ./...
+          go build -trimpath -ldflags="-s -w" -o ../phonecam-webrtc .
+      - uses: actions/upload-artifact@v4
+        with:
+          name: phonecam-webrtc-linux-x86_64
+          path: desktop/native/phonecam-webrtc
+
+  android:
+    name: Build Android Companion APK
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: android
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+      - uses: gradle/actions/setup-gradle@v4
+      - name: Ensure Android SDK platform 35
+        run: |
+          yes | "${ANDROID_HOME}/cmdline-tools/latest/bin/sdkmanager" \
+            "platforms;android-35" "build-tools;35.0.0" > /dev/null
+      - name: Build debug APK
+        run: ./gradlew --no-daemon testDebugUnitTest assembleDebug
+      - name: Build signed release APK (when secrets are configured)
+        if: ${{ env.HAS_KEYSTORE == 'true' }}
+        env:
+          HAS_KEYSTORE: ${{ secrets.PHONECAM_KEYSTORE_BASE64 != '' }}
+          PHONECAM_KEYSTORE_BASE64: ${{ secrets.PHONECAM_KEYSTORE_BASE64 }}
+          PHONECAM_KEYSTORE_PASSWORD: ${{ secrets.PHONECAM_KEYSTORE_PASSWORD }}
+          PHONECAM_KEY_ALIAS: ${{ secrets.PHONECAM_KEY_ALIAS }}
+          PHONECAM_KEY_PASSWORD: ${{ secrets.PHONECAM_KEY_PASSWORD }}
+        run: |
+          keystore="$RUNNER_TEMP/phonecam-release.jks"
+          trap 'rm -f "$keystore"' EXIT
+          echo "$PHONECAM_KEYSTORE_BASE64" | base64 -d > "$keystore"
+          PHONECAM_KEYSTORE_PATH="$keystore" ./gradlew --no-daemon assembleRelease
+      - name: Upload debug APK
+        uses: actions/upload-artifact@v4
+        with:
+          name: phonecam-companion-debug-apk
+          path: android/app/build/outputs/apk/debug/app-debug.apk
+      - name: Upload release APK (if built)
+        uses: actions/upload-artifact@v4
+        with:
+          name: phonecam-companion-release-apk
+          path: android/app/build/outputs/apk/release/app-release.apk
+          if-no-files-found: ignore
+
+  linux-bundle:
+    name: Package Linux x86_64 Bundle
+    needs: [go-webrtc, android]
+    runs-on: ubuntu-latest
+    container:
+      image: archlinux:base-devel
+    env:
+      BLOOD_VERSION: "0.0.24"
+      WGPU_VERSION: "v29.0.1.1"
+      SCRCPY_VERSION: "v5.2"
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install build dependencies
+        run: |
+          pacman -Sy --noconfirm --needed \
+            git curl tar unzip meson ninja gcc clang pkgconf python sdl3 ffmpeg \
+            wayland libxcb libxkbcommon freetype2 harfbuzz fontconfig
+      - name: Install Blood, wgpu-native, and scrcpy tools
+        run: |
+          mkdir -p "$HOME/.local/blood/$BLOOD_VERSION" "$HOME/.local/blood/wgpu" "$HOME/.local/opt" /tmp/wgpu
+          curl -fsSL "https://github.com/anomalyco/blood/releases/download/v${BLOOD_VERSION}/blood-${BLOOD_VERSION}-linux-x86_64.tar.gz" \
+            | tar -xz -C "$HOME/.local/blood/$BLOOD_VERSION" --strip-components=1
+          curl -fsSL "https://github.com/gfx-rs/wgpu-native/releases/download/${WGPU_VERSION}/wgpu-linux-x86_64-release.zip" \
+            -o /tmp/wgpu.zip
+          unzip -q /tmp/wgpu.zip -d /tmp/wgpu
+          cp -r /tmp/wgpu/include "$HOME/.local/blood/wgpu/"
+          cp -r /tmp/wgpu/lib "$HOME/.local/blood/wgpu/"
+          install -d /usr/local/include /usr/local/lib
+          cp -r /tmp/wgpu/include/* /usr/local/include/
+          cp -r /tmp/wgpu/lib/* /usr/local/lib/
+          ldconfig
+          curl -fsSL "https://github.com/Genymobile/scrcpy/releases/download/${SCRCPY_VERSION}/scrcpy-linux-x86_64-${SCRCPY_VERSION}.tar.gz" \
+            | tar -xz -C "$HOME/.local/opt"
+      - uses: actions/download-artifact@v4
+        with:
+          name: phonecam-webrtc-linux-x86_64
+          path: desktop/native
+      - name: Mark WebRTC helper executable
+        run: chmod +x desktop/native/phonecam-webrtc
+      - uses: actions/download-artifact@v4
+        with:
+          name: phonecam-companion-debug-apk
+          path: android/app/build/outputs/apk/debug
+      - name: Build native client, Blood UI, and bundle
+        env:
+          PHONECAM_IN_BUILD: "1"
+          BLOOD_CC: "${{ github.workspace }}/desktop/wgpu-cc"
+        run: |
+          (cd desktop/native && ./build-client)
+          ./desktop/build
+          ./desktop/bundle
+      - uses: actions/upload-artifact@v4
+        with:
+          name: phonecam-linux-bundle
+          path: |
+            dist/PhoneCam-standalone-x86_64.tar.gz
+            dist/PhoneCam-standalone-x86_64.tar.gz.sha256
+
+  publish:
+    name: Publish GitHub Release
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: [linux-bundle, android]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: phonecam-linux-bundle
+          path: release-assets
+      - uses: actions/download-artifact@v4
+        with:
+          name: phonecam-companion-debug-apk
+          path: release-assets-debug
+      - uses: actions/download-artifact@v4
+        continue-on-error: true
+        with:
+          name: phonecam-companion-release-apk
+          path: release-assets-release
+      - name: Collect assets and SHA-256 checksums
+        run: |
+          cp release-assets-debug/app-debug.apk release-assets/phonecam-companion-debug.apk
+          if [[ -f release-assets-release/app-release.apk ]]; then
+            cp release-assets-release/app-release.apk release-assets/phonecam-companion-release.apk
+          fi
+          rm -f release-assets/*.sha256
+          (cd release-assets && sha256sum * > SHA256SUMS.txt)
+      - uses: softprops/action-gh-release@v2
+        with:
+          generate_release_notes: true
+          files: release-assets/*

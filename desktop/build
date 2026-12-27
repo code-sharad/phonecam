@@ -1,0 +1,34 @@
+#!/usr/bin/env bash
+set -euo pipefail
+cd "$(dirname "$0")"
+
+BLOOD_HOME="${BLOOD_HOME:-$HOME/.local/blood}"
+BLOOD_VERSION="${BLOOD_VERSION:-0.0.24}"
+CLANG_DIR="${CLANG_DIR:-$BLOOD_HOME/clang23}"
+WGPU_DIR="${WGPU_DIR:-$BLOOD_HOME/wgpu}"
+BLOOD_CACHE="${BLOOD_CACHE:-$HOME/.cache/blood}"
+
+export PATH="$BLOOD_HOME/$BLOOD_VERSION:$PATH"
+if [[ -z ${PHONECAM_IN_BUILD:-} ]]; then
+    python3 -B -m unittest test_capture test_companion
+fi
+
+# Blood expects native headers under system prefixes. When wgpu headers are not
+# installed in /usr/local, stage local tools read-only via Bubblewrap.
+if [[ -d $CLANG_DIR && -d $WGPU_DIR && ! -e /usr/local/include/webgpu/wgpu.h ]] && command -v bwrap >/dev/null 2>&1; then
+    mkdir -p "$BLOOD_CACHE"
+    exec bwrap --die-with-parent --ro-bind / / --dev /dev --proc /proc --tmpfs /tmp \
+        --bind "$PWD/ui" "$PWD/ui" --bind "$BLOOD_CACHE" "$BLOOD_CACHE" \
+        --ro-bind "$CLANG_DIR/usr/bin" /usr/local/bin \
+        --ro-bind "$WGPU_DIR/include" /usr/local/include \
+        --ro-bind "$WGPU_DIR/lib" /usr/local/lib \
+        --setenv PATH "/usr/local/bin:$PATH" \
+        --setenv PHONECAM_IN_BUILD 1 \
+        --setenv LD_LIBRARY_PATH "$CLANG_DIR/usr/lib:/usr/local/lib" \
+        --setenv BLOOD_CC "$PWD/wgpu-cc" "$PWD/build"
+fi
+
+cd ui
+blood check
+blood test
+blood build -o phonecam

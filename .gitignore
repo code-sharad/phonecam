@@ -1,3 +1,55 @@
+# Build & release artifacts
 /dist/
-/native/phonecam-client
+/desktop/ui/phonecam
+/desktop/native/phonecam-client
+/desktop/native/phonecam-webrtc
+*.tar.gz
+*.sha256
+SHA256SUMS.txt
+
+# Blood compiler cache
+.blood/
+
+# Python
 __pycache__/
+*.py[cod]
+.pytest_cache/
+.venv/
+
+# Go
+*.test
+*.out
+
+# Android / Gradle
+android/.gradle/
+android/.kotlin/
+android/build/
+android/app/build/
+android/local.properties
+android/captures/
+android/.externalNativeBuild/
+android/.cxx/
+*.apk
+*.aab
+*.ap_
+
+# Secrets, keys, and certificates
+*.jks
+*.keystore
+*.key
+*.pem
+*.crt
+*.csr
+*.p12
+*.pfx
+.env
+.env.*
+!.env.example
+
+# IDE / OS
+.idea/
+*.iml
+.vscode/
+.DS_Store
+*.swp
+*~

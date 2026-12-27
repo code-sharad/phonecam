@@ -1,0 +1,1150 @@
+namespace phonecam
+
+@derive(Copy, Eq) enum Mode { Idle, Preview, Record, Test }
+@derive(Copy, Eq) enum Monitor { Off, Meter, Listen }
+@derive(Copy, Eq) enum ConnOp { None, Pair, Connect, Disconnect, Scan, CompProbe, CompPairQr, CompPairCode, CompUnpair }
+@derive(Eq) enum Msg {
+    Refresh, Lens(bool), Rotate(u64), Mic(bool), Start(Mode), Tick, Folder, Quit, Ignore
+    View(bool), Quality(u64), Bitrate(u64), MonitorMic(Monitor), Webcam(bool)
+    Boot, OpenConn, CloseConn, TransportSel(Transport)
+    PairAddr(str), PairCode(str), ConnectAddr(str)
+    PairMsg, ConnectMsg, DisconnectMsg, ScanMsg
+    SuggestPair(str), SuggestConnect(str), ConnTick
+    CompAddr(str), CompCode(str), CompProbeMsg, CompPairQrMsg, CompPairCodeMsg, CompUnpairMsg, CancelQr
+}
+struct State {
+    link: Link
+    front: bool = false
+    rotation: u64 = 0
+    phone: bool = true
+    embedded: bool = true
+    vcam: bool = false
+    vcam_dev: str = ""
+    quality: u64 = 1080
+    bitrate: u64 = 8
+    monitor: Monitor = .Meter
+    level: u64 = 0
+    metering: bool = false
+    source: str = ""
+    image: ui.ImageId = ui.ImageId.none()
+    frame_due: bool = false
+    last_frame_seq: str = ""
+    mode: Mode = .Idle
+    next: Mode = .Idle
+    stopping: bool = false
+    notice: str = ""
+    link_stats: str = ""
+    clock: str = "00:00"
+    failed: bool = false
+    transport: Transport = .Usb
+    sheet: bool = false
+    pair_addr: str = ""
+    pair_code: str = ""
+    connect_addr: str = ""
+    conn_op: ConnOp = .None
+    conn_notice: str = ""
+    conn_elapsed: u64 = 0
+    conn_target: str = ""
+    pair_hints: Vec<str> = []
+    connect_hints: Vec<str> = []
+    last_wifi: str = ""
+    active_wifi: str = ""
+    last_companion: str = ""
+    comp_addr: str = ""
+    comp_code: str = ""
+    comp_paired: bool = false
+    comp_name: str = ""
+    comp_ip: str = ""
+    qr_path: str = ""
+    qr_size: u64 = 240
+    qr_image: ui.ImageId = ui.ImageId.none()
+}
+
+fn preferences(s: State) -> str {
+    let camera = if s.front { "front" } else { "back" }
+    let mic = if s.phone { "phone" } else { "laptop" }
+    let view_mode = if s.embedded { "embedded" } else { "separate" }
+    let meter = if s.monitor == .Off { "off" } else { "meter" }
+    let transport = match s.transport {
+        .Usb => "usb"
+        .Wifi => "wifi"
+        .Companion => "companion"
+    }
+    let endpoint = if s.last_wifi.is_empty() { "-" } else { s.last_wifi.clone() }
+    let comp_ep = if s.last_companion.is_empty() { "-" } else { s.last_companion.clone() }
+    let vcam = if s.vcam { "vcam" } else { "novcam" }
+    "$camera ${s.rotation} $mic ${s.quality} ${s.bitrate} $view_mode $meter $transport $endpoint $comp_ep $vcam"
+}
+
+fn restore(mut s: State, text: str) {
+    let fields = text.trim().split(" ")
+    if fields.len() < 7 { return }
+    s.front = fields[0] == "front"
+    s.rotation = match fields[1] { "90" => 90, "180" => 180, "270" => 270, _ => 0 }
+    s.phone = fields[2] != "laptop"
+    s.quality = if fields[3] == "720" { 720u64 } else { 1080u64 }
+    s.bitrate = match fields[4] { "4" => 4, "12" => 12, "16" => 16, "24" => 24, _ => 8 }
+    s.embedded = fields[5] != "separate"
+    s.monitor = if fields[6] == "off" { .Off } else { .Meter }
+    if fields.len() >= 8 {
+        s.transport = if fields[7] == "wifi" { .Wifi }
+            else if fields[7] == "companion" { .Companion }
+            else { .Usb }
+    }
+    if fields.len() >= 9 && fields[8] != "-" && valid_endpoint(fields[8]) {
+        s.last_wifi = fields[8].clone()
+        s.active_wifi = ""
+    }
+    if fields.len() >= 10 && fields[9] != "-" && valid_companion_addr(fields[9]) {
+        s.last_companion = fields[9].clone()
+    }
+    if fields.len() >= 11 {
+        s.vcam = fields[10] == "vcam"
+    }
+}
+
+fn load_settings(mut s: State, dir: str) needs { std.sys.Fs } {
+    try {
+        if std.sys.Fs.exists("$dir/preferences")? {
+            restore(mut s, std.sys.Fs.read_text("$dir/preferences")?)
+        }
+    } catch {
+        std.sys.IoError { .. } => s.notice = "Could not read preferences."
+        std.Malformed { .. } => s.notice = "Using default settings."
+    }
+}
+
+fn save_settings(dir: str, text: str) -> bool needs { std.sys.Fs } {
+    try {
+        std.sys.Fs.make_dir_all(dir)?
+        std.sys.Fs.write_atomic("$dir/preferences", std.bytes.of_str(text))?
+        true
+    } catch { std.sys.IoError { .. } => false }
+}
+
+fn editable(s: State) -> bool {
+    !s.stopping && (s.mode == .Idle || s.mode == .Preview)
+}
+
+fn saved_endpoint(s: State) -> str {
+    match s.transport {
+        .Usb => ""
+        .Wifi => if !s.active_wifi.is_empty() { s.active_wifi.clone() } else { s.last_wifi.clone() }
+        .Companion => s.last_companion.clone()
+    }
+}
+
+fn cancel_qr_state(mut s: State, close: bool) {
+    if close { s.sheet = false }
+    s.qr_path = ""
+    s.comp_code = ""
+    s.pair_code = ""
+    if s.conn_op == .CompPairQr {
+        s.conn_op = .None
+        s.conn_target = ""
+        s.conn_elapsed = 0
+        s.conn_notice = ""
+    }
+}
+
+fn close_sheet(mut s: State) {
+    cancel_qr_state(mut s, true)
+}
+
+fn cancel_qr_child(mut s: State, mut conn_child: Option<std.sys.IoChild>, close: bool) needs { std.sys.Process } {
+    let was_qr = s.conn_op == .CompPairQr
+    cancel_qr_state(mut s, close)
+    if was_qr {
+        let old = std.mem.replace(mut conn_child, .None)
+        if move old is .Some(c) {
+            c.close_stdin()
+            put_conn(mut conn_child, move c)
+        }
+    }
+}
+
+fn extract_error_line(text: str, fallback: str) -> str {
+    for line in text.lines() {
+        let trimmed = line.trim()
+        if trimmed.starts_with("error ") {
+            let msg = trimmed[6..trimmed.len()].trim()
+            if !msg.is_empty() && msg.len() <= 160u64 && !all_digits(msg) {
+                return msg.clone()
+            }
+        }
+    }
+    fallback.clone()
+}
+
+fn pair_ok(text: str, ok: bool) -> bool {
+    ok && text.contains("paired to")
+}
+
+fn connect_ok(text: str) -> bool {
+    let trimmed = text.trim()
+    trimmed.starts_with("connected") || trimmed.starts_with("already connected")
+}
+
+fn pair_message(text: str, ok: bool) -> str {
+    if pair_ok(text, ok) { return "Paired. Now enter the Wi-Fi connect address from your phone." }
+    if text.contains("Wrong password") {
+        "Wrong pairing code. Try again."
+    } else if text.contains("timed out") || text.contains("Timed out") {
+        "Pairing timed out. Check the address and that both devices share Wi-Fi."
+    } else {
+        "Pairing failed. Check the pairing address and code, then try again."
+    }
+}
+
+fn connect_message(text: str) -> str {
+    if connect_ok(text) {
+        "Connected via Wi-Fi."
+    } else {
+        "Could not connect. Check the Wi-Fi address and open Wireless debugging on the phone."
+    }
+}
+
+fn connect_result_notice(link: Link, text: str) -> str {
+    if link == .Ready {
+        "Connected via Wi-Fi."
+    } else if connect_ok(text) {
+        guidance(.Wifi, link)
+    } else {
+        connect_message(text)
+    }
+}
+
+fn apply_connect_result(mut s: State, target: str, text: str, link: Link) {
+    if connect_ok(text) {
+        s.transport = .Wifi
+        s.last_wifi = target.clone()
+        s.connect_addr = target.clone()
+        s.link = link
+        s.conn_notice = connect_result_notice(link, text)
+        if link == .Ready {
+            s.active_wifi = target.clone()
+            s.notice = ""
+            s.failed = false
+            close_sheet(mut s)
+        } else {
+            s.active_wifi = ""
+            if !s.sheet { s.notice = guidance(.Wifi, link) }
+        }
+    } else {
+        s.link = link
+        if link != .Ready { s.active_wifi = "" }
+        s.conn_notice = connect_message(text)
+        if !s.sheet && s.transport == .Wifi {
+            s.notice = "Could not reconnect Wi-Fi. Open Wi-Fi connection to update the address."
+        }
+    }
+}
+
+// Keep in sync with native/monitor.h, which publishes decoded frames unscaled.
+fn preview_shape(rotation: u64, quality: u64) -> (u64, u64) {
+    let landscape = (if quality == 720 { 1280u64 } else { 1920u64 },
+                     if quality == 720 { 720u64 } else { 1080u64 })
+    if rotation % 180 == 0 { landscape } else { (landscape.1, landscape.0) }
+}
+
+fn next_monitor(m: Monitor) -> Monitor {
+    match m { .Off => .Meter, .Meter => .Listen, .Listen => .Off }
+}
+
+fn finish(move child: std.sys.IoChild) needs { std.sys.Process } {
+    // Sending EOF lets the worker stop both inputs and finalize the MP4.
+    try { let _ = child.close()? } catch { std.sys.IoError { .. } => return }
+}
+
+fn put(mut child: Option<std.sys.IoChild>, move c: std.sys.IoChild) needs { std.sys.Process } {
+    let old = std.mem.replace(mut child, .Some(move c))
+    if move old is .Some(prev) { finish(move prev) }
+}
+
+fn put_conn(mut conn_child: Option<std.sys.IoChild>, move c: std.sys.IoChild) needs { std.sys.Process } {
+    let old = std.mem.replace(mut conn_child, .Some(move c))
+    if move old is .Some(prev) { prev.abort() }
+}
+
+fn conn_child_new_prog(prog: str, move args: Vec<str>, pipe_stdin: bool) -> Option<std.sys.IoChild> needs { std.sys.Process } {
+    let cmd = std.sys.command(prog)
+    for a in move args { std.sys.arg(mut cmd, a) }
+    try {
+        let c = std.sys.spawn_io(cmd, std.sys.SpawnOptions {
+            stdin: if pipe_stdin { .Pipe } else { .Null },
+            stdout: .Capture, stderr: .Capture, own_group: true, reset_sigpipe: true
+        })?
+        .Some(c)
+    } catch {
+        std.sys.IoError { .. } => .None
+    }
+}
+
+fn conn_child_new(move args: Vec<str>) -> Option<std.sys.IoChild> needs { std.sys.Process } {
+    conn_child_new_prog("adb", move args, false)
+}
+
+fn begin_conn_prog(mut s: State, prog: str, op: ConnOp, move args: Vec<str>, notice: str,
+                   pipe_stdin: bool, mut conn_child: Option<std.sys.IoChild>,
+                   mut cmds: ui.Cmds<Msg>) needs { std.sys.Process } {
+    let old = std.mem.replace(mut conn_child, .None)
+    if move old is .Some(prev) { prev.abort() }
+    match conn_child_new_prog(prog, move args, pipe_stdin) {
+        .Some(c) => {
+            put_conn(mut conn_child, move c)
+            s.conn_op = op
+            s.conn_elapsed = 0
+            s.conn_notice = notice.clone()
+            if !s.sheet { s.notice = notice.clone() }
+            cmds.after(std.time.millis(100), .ConnTick)
+        }
+        .None => {
+            s.conn_op = .None
+            s.conn_notice = if prog == "adb" {
+                "Could not run adb. Check Android platform tools."
+            } else {
+                "Could not run companion worker. Check Python and OpenSSL."
+            }
+            if !s.sheet { s.notice = s.conn_notice.clone() }
+        }
+    }
+}
+
+fn begin_conn(mut s: State, op: ConnOp, move args: Vec<str>, notice: str,
+              mut conn_child: Option<std.sys.IoChild>, mut cmds: ui.Cmds<Msg>) needs { std.sys.Process } {
+    begin_conn_prog(mut s, "adb", op, move args, notice, false, mut conn_child, mut cmds)
+}
+
+fn receive_conn_line(mut s: State, text: str) {
+    for line in text.lines() {
+        let parts = std.text.split_whitespace(line)
+        if parts.len() >= 4u64 && parts[0] == "qr_rgba" {
+            let path = parts[1].clone()
+            if path.starts_with("/dev/shm/phonecam-qr-") {
+                let sz = try { std.num.parse_u64(parts[2])? } catch {
+                    std.Malformed { .. } => 240u64
+                    std.Overflow { .. } => 240u64
+                }
+                if sz >= 64u64 && sz <= 1024u64 {
+                    s.qr_path = path
+                    s.qr_size = sz
+                    s.conn_notice = "Scan this QR code with PhoneCam Companion on your phone."
+                }
+            }
+        }
+    }
+}
+
+fn finish_conn(mut s: State, text: str, exit: std.sys.Exit) needs { std.sys.Process } {
+    let op = s.conn_op
+    if op == .None { return }
+    s.conn_op = .None
+    s.pair_code = ""
+    s.comp_code = ""
+    s.qr_path = ""
+    let target = s.conn_target.clone()
+    s.conn_target = ""
+    let ok = exit == (std.sys.Exit.Code { code: 0u8 })
+    match op {
+        .Pair => {
+            s.conn_notice = pair_message(text, ok)
+        }
+        .Connect => {
+            let link = if connect_ok(text) {
+                detect(.Wifi, target)
+            } else {
+                detect(s.transport, saved_endpoint(s))
+            }
+            apply_connect_result(mut s, target, text, link)
+        }
+        .Disconnect => {
+            if ok {
+                if !target.is_empty() && s.active_wifi == target { s.active_wifi = "" }
+                s.link = detect(s.transport, saved_endpoint(s))
+                s.conn_notice = "Disconnected Wi-Fi."
+            } else {
+                s.conn_notice = "Disconnect failed. Try again."
+            }
+        }
+        .Scan => {
+            let hints = parse_mdns(text)
+            s.pair_hints = move hints.pair
+            s.connect_hints = move hints.connect
+            s.conn_notice = if s.pair_hints.is_empty() && s.connect_hints.is_empty() {
+                "No wireless debugging addresses found. Open Wireless debugging on the phone, then try again."
+            } else {
+                "Found wireless debugging addresses. Click Use to fill one in."
+            }
+        }
+        .CompProbe => {
+            let (link, paired, name, ip) = parse_companion_probe(text)
+            s.comp_paired = paired
+            s.comp_name = name.clone()
+            if !ip.is_empty() { s.comp_ip = ip.clone() }
+            if s.transport == .Companion { s.link = link }
+            if link == .Ready {
+                s.notice = ""
+                s.failed = false
+                s.conn_notice = if name.is_empty() { "Connected via Companion." } else { "Connected to $name." }
+            } else if !paired {
+                s.conn_notice = "Not paired yet. Scan the QR code or enter a 6-digit code."
+                if !s.sheet && s.transport == .Companion { s.notice = guidance(.Companion, .Missing) }
+            } else {
+                s.conn_notice = "Phone not reachable yet. Open PhoneCam Companion on your phone."
+                if !s.sheet && s.transport == .Companion { s.notice = guidance(.Companion, link) }
+            }
+        }
+        .CompPairQr => {
+            if ok && text.contains("paired to") {
+                let (paired, name) = detect_companion_status()
+                s.comp_paired = paired
+                s.comp_name = name.clone()
+                s.transport = .Companion
+                s.link = .Ready
+                s.notice = ""
+                s.failed = false
+                s.conn_notice = if name.is_empty() { "Paired via Companion." } else { "Paired with $name." }
+                close_sheet(mut s)
+            } else {
+                s.conn_notice = extract_error_line(text, "QR pairing cancelled or timed out. Try again.")
+            }
+        }
+        .CompPairCode => {
+            if ok && text.contains("paired to") {
+                let (paired, name) = detect_companion_status()
+                s.comp_paired = paired
+                s.comp_name = name.clone()
+                s.transport = .Companion
+                s.link = .Ready
+                s.notice = ""
+                s.failed = false
+                s.conn_notice = if name.is_empty() { "Paired via Companion." } else { "Paired with $name." }
+                close_sheet(mut s)
+            } else {
+                let raw = extract_error_line(text, "Pairing failed. Check the 6-digit code and phone address.")
+                s.conn_notice = if raw.contains("rejected") || raw.contains("bad_code") || raw.contains("code") {
+                    "Pairing rejected. Check the 6-digit code and try again."
+                } else {
+                    raw
+                }
+            }
+        }
+        .CompUnpair => {
+            if ok {
+                s.comp_paired = false
+                s.comp_name = ""
+                s.comp_ip = ""
+                if s.transport == .Companion { s.link = .Missing }
+                s.conn_notice = "Unpaired phone."
+            } else {
+                s.conn_notice = "Could not unpair phone. Try again."
+            }
+        }
+        .None => {}
+    }
+}
+
+fn conn_tick(mut s: State, mut cmds: ui.Cmds<Msg>, mut conn_child: Option<std.sys.IoChild>) needs { std.sys.Process } {
+    let old = std.mem.replace(mut conn_child, .None)
+    if move old is .Some(c) {
+        s.conn_elapsed += 1
+        if s.conn_op == .None {
+            let done = try { c.try_wait()? } catch { std.sys.IoError { .. } => .Some(std.sys.Exit.Unknown) }
+            if done.is_some() {
+                try { let _ = c.close()? } catch { std.sys.IoError { .. } => {} }
+                return
+            }
+            if s.conn_elapsed > 150u64 {
+                c.abort()
+                return
+            }
+            put_conn(mut conn_child, move c)
+            cmds.after(std.time.millis(100), .ConnTick)
+            return
+        }
+        if s.conn_op == .CompPairQr {
+            let chunk = std.bytes.Bytes.new()
+            try {
+                let _ = c.read_stdout_within(mut chunk, 0u64)?
+                if chunk.len() > 0 { receive_conn_line(mut s, chunk.to_str()?) }
+            } catch {
+                std.sys.IoError { .. } => {}
+                std.Malformed { .. } => {}
+            }
+        }
+        let done = try { c.try_wait()? } catch { std.sys.IoError { .. } => .Some(std.sys.Exit.Unknown) }
+        if done.is_none() {
+            let limit = if s.conn_op == .CompPairQr { 650u64 } else { 150u64 }
+            if s.conn_elapsed > limit {
+                if s.conn_op == .CompPairQr { c.close_stdin() }
+                c.abort()
+                s.conn_notice = match s.conn_op {
+                    .Pair => "Pairing timed out. Check the address and code."
+                    .Connect => "Connection timed out. Check the Wi-Fi address."
+                    .Disconnect => "Disconnect timed out. Try again."
+                    .Scan => "Search timed out. Try again."
+                    .CompProbe => "Phone did not respond. Open PhoneCam Companion on your phone."
+                    .CompPairQr => "QR pairing timed out. Try again."
+                    .CompPairCode => "Pairing timed out. Check the code and phone address."
+                    .CompUnpair => "Unpair timed out. Try again."
+                    .None => ""
+                }
+                if !s.sheet && !s.conn_notice.is_empty() { s.notice = s.conn_notice.clone() }
+                if s.conn_op == .Connect { s.active_wifi = "" }
+                s.conn_op = .None
+                s.pair_code = ""
+                s.comp_code = ""
+                s.qr_path = ""
+                s.conn_target = ""
+                return
+            }
+            put_conn(mut conn_child, move c)
+            cmds.after(std.time.millis(100), .ConnTick)
+            return
+        }
+        let exit = match done { .Some(e) => e, .None => std.sys.Exit.Unknown }
+        let combined = try {
+            let out = c.close()?
+            let both = out.stdout.clone()
+            both.push(out.stderr)
+            both
+        } catch { std.sys.IoError { .. } => "".clone() }
+        finish_conn(mut s, combined, exit)
+    }
+}
+
+fn start(mut s: State, mode: Mode, mut cmds: ui.Cmds<Msg>, mut child: Option<std.sys.IoChild>) needs { std.sys.Process } {
+    s.notice = ""
+    s.failed = false
+    s.clock = "00:00"
+    s.link_stats = ""
+    s.source = ""
+    s.last_frame_seq = ""
+    s.metering = false
+    s.level = 0
+    if mode != .Preview && s.monitor == .Listen { s.monitor = .Meter }
+    let endpoint = saved_endpoint(s)
+    if s.vcam && mode != .Test { s.vcam_dev = detect_vcam() }
+    if s.transport != .Companion && (mode != .Test || s.phone) {
+        s.link = detect(s.transport, endpoint)
+        if s.link != .Ready { return }
+    } else if s.transport == .Companion && (mode != .Test || s.phone) && s.link != .Ready {
+        return
+    }
+    let cmd = std.sys.command("python3")
+    std.sys.arg(mut cmd, "capture.py")
+    std.sys.arg(mut cmd, match mode { .Preview => "preview", .Record => "record", .Test => "test", .Idle => "idle" })
+    std.sys.arg(mut cmd, if s.front { "front" } else { "back" })
+    std.sys.arg(mut cmd, "${s.rotation}")
+    std.sys.arg(mut cmd, if s.phone { "phone" } else { "laptop" })
+    std.sys.arg(mut cmd, "${s.quality}")
+    std.sys.arg(mut cmd, "${s.bitrate}")
+    std.sys.arg(mut cmd, if s.embedded { "embedded" } else { "separate" })
+    std.sys.arg(mut cmd, if mode != .Preview { "off" } else {
+        match s.monitor { .Off => "off", .Meter => "meter", .Listen => "listen" }
+    })
+    std.sys.arg(mut cmd, match s.transport { .Usb => "usb", .Wifi => "wifi", .Companion => "companion" })
+    std.sys.arg(mut cmd, endpoint)
+    if s.vcam && mode != .Test { std.sys.arg(mut cmd, "--vcam") }
+    try {
+        let c = std.sys.spawn_io(cmd, std.sys.SpawnOptions {
+            stdin: .Pipe, stdout: .Capture, stderr: .Inherit, own_group: true, reset_sigpipe: true
+        })?
+        put(mut child, move c)
+        s.mode = mode
+        s.notice = "Starting…"
+        cmds.after(std.time.millis(100), .Tick)
+    } catch {
+        std.sys.IoError { .. } => { s.failed = true; s.notice = "Cannot start the Python capture worker." }
+    }
+}
+
+fn two(n: u64) -> str { if n < 10 { "0$n" } else { "$n" } }
+
+fn receive(mut s: State, text: str) {
+    for line in text.lines() {
+        let parts = line.split(" ")
+        if parts.is_empty() { continue }
+        let name = parts[0]
+        if name == "saving" { s.notice = "Saving MP4…"; s.stopping = true; s.metering = false; continue }
+        if parts.len() < 2 { continue }
+        if name == "link" {
+            s.link_stats = line[5..line.len()].clone()
+            continue
+        }
+        if name == "source" {
+            if parts[1].starts_with("/dev/shm/phonecam-") { s.source = parts[1].clone() }
+            continue
+        }
+        if name == "error" || name == "saved" || name == "partial" || name == "tested" {
+            s.failed = name == "error" || name == "partial"
+            let detail = line[name.len()+1..line.len()].clone()
+            s.notice = if name == "saved" { "Saved  $detail" }
+                else if name == "partial" { "Interrupted  $detail" }
+                else { detail.clone() }
+        } else if !s.stopping {
+            let sec = try { std.num.parse_u64(parts[1])? } catch {
+                std.Malformed { .. } => 0u64
+                std.Overflow { .. } => 0u64
+            }
+            if name == "level" {
+                s.level = std.num.min(sec, 60u64)
+                s.metering = true
+                continue
+            }
+            if name == "playing" { s.metering = false }
+            s.clock = "${two(sec / 60)}:${two(sec % 60)}"
+            s.notice = if name == "testing" { "Speak now…" }
+                else if name == "playing" { "Playing your sample…" }
+                else if name == "record" { if s.phone { "Recording  ·  Phone mic" } else { "Recording  ·  Laptop mic" } }
+                else if s.monitor == .Listen { "Preview  ·  Listening live" }
+                else if s.monitor == .Meter { "Preview  ·  Mic active" }
+                else { "Preview  ·  Mic off" }
+        }
+    }
+}
+
+fn tick(mut s: State, mut cmds: ui.Cmds<Msg>, mut child: Option<std.sys.IoChild>) needs { std.sys.Process } {
+    let old = std.mem.replace(mut child, .None)
+    if move old is .Some(c) {
+        let bytes = std.bytes.Bytes.new()
+        try {
+            let _ = c.read_stdout_within(mut bytes, 0u64)?
+            if bytes.len() > 0 { receive(mut s, bytes.to_str()?) }
+        } catch {
+            std.sys.IoError { kind, .. } => {
+                if kind != .TimedOut && kind != .WouldBlock { s.notice = "Waiting for capture status…" }
+            }
+            std.Malformed { .. } => s.notice = "Unreadable capture status."
+        }
+        let done = try { c.try_wait()? } catch { std.sys.IoError { .. } => .Some(.Unknown) }
+        if done.is_none() {
+            put(mut child, move c)
+            s.frame_due = true
+            let poll_ms = if s.embedded && (s.mode == .Preview || s.mode == .Record) { 25 } else { 50 }
+            cmds.after(std.time.millis(poll_ms), .Tick)
+            return
+        }
+        let ok = try {
+            let out = c.close()?
+            receive(mut s, out.stdout)
+            out.status == (std.sys.Exit.Code { code: 0u8 })
+        } catch { std.sys.IoError { .. } => false }
+        if !ok && !s.failed {
+            s.failed = true
+            s.notice = match s.transport {
+                .Wifi => "Capture failed. Check Wi-Fi and microphone access."
+                .Companion => "Capture failed. Check Companion connection and microphone access."
+                .Usb => "Capture failed. Check USB and microphone access."
+            }
+        }
+        if !s.failed && (s.mode == .Preview || (s.mode == .Test && s.stopping)) { s.notice = "" }
+        s.mode = .Idle
+        s.metering = false
+        s.source = ""
+        s.last_frame_seq = ""
+        if s.next != .Preview && s.monitor == .Listen { s.monitor = .Meter }
+        s.stopping = false
+        let next = s.next
+        s.next = .Idle
+        if next != .Idle { start(mut s, next, mut cmds, mut child) }
+        else if !ok { s.link = detect(s.transport, saved_endpoint(s)) }
+    }
+}
+
+fn stop(mut s: State, next: Mode, mut child: Option<std.sys.IoChild>) needs { std.sys.Process } {
+    let old = std.mem.replace(mut child, .None)
+    if move old is .Some(c) {
+        s.stopping = true
+        s.metering = false
+        s.next = next
+        s.notice = if s.mode == .Record { "Saving MP4…" } else { "Stopping…" }
+        c.close_stdin()
+        put(mut child, move c)
+    }
+}
+
+fn update(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>, mut child: Option<std.sys.IoChild>,
+          mut conn_child: Option<std.sys.IoChild>) needs { std.sys.Process } {
+    match msg {
+        .Ignore => {}
+        .Quit => {
+            if s.sheet { cancel_qr_child(mut s, mut conn_child, true) } else { cmds.quit() }
+        }
+        .Tick => tick(mut s, mut cmds, mut child)
+        .ConnTick => conn_tick(mut s, mut cmds, mut conn_child)
+        .Boot => {
+            if s.transport == .Wifi && !s.last_wifi.is_empty() && s.conn_op == .None && s.mode == .Idle {
+                s.conn_target = s.last_wifi.clone()
+                let args: Vec<str> = []
+                args.push("connect".clone())
+                args.push(s.last_wifi.clone())
+                begin_conn(mut s, .Connect, move args, "Reconnecting Wi-Fi…", mut conn_child, mut cmds)
+            } else if s.transport == .Companion && s.comp_paired && s.conn_op == .None && s.mode == .Idle {
+                let args: Vec<str> = []
+                args.push("companion.py".clone())
+                args.push("probe".clone())
+                let addr = s.last_companion.trim().clone()
+                if !addr.is_empty() {
+                    args.push("--explicit".clone())
+                    args.push(addr)
+                }
+                begin_conn_prog(mut s, "python3", .CompProbe, move args, "Looking for phone…", false, mut conn_child, mut cmds)
+            }
+        }
+        .OpenConn => {
+            if s.mode == .Idle {
+                s.sheet = true
+                s.conn_notice = ""
+                if s.transport == .Wifi && s.connect_addr.is_empty() && !s.last_wifi.is_empty() {
+                    s.connect_addr = s.last_wifi.clone()
+                }
+                if s.transport == .Companion {
+                    let (paired, name) = detect_companion_status()
+                    s.comp_paired = paired
+                    s.comp_name = name
+                    if s.comp_addr.is_empty() && !s.last_companion.is_empty() {
+                        s.comp_addr = s.last_companion.clone()
+                    }
+                    s.link = if paired { if s.link == .Ready { .Ready } else { .Offline } } else { .Missing }
+                } else {
+                    s.link = detect(s.transport, saved_endpoint(s))
+                    s.active_wifi = if s.transport == .Wifi && s.link == .Ready {
+                        saved_endpoint(s)
+                    } else {
+                        ""
+                    }
+                }
+            }
+        }
+        .CancelQr => {
+            if s.conn_op == .CompPairQr {
+                cancel_qr_child(mut s, mut conn_child, false)
+            }
+        }
+        .CloseConn => {
+            cancel_qr_child(mut s, mut conn_child, true)
+        }
+        .TransportSel(t) => {
+            if s.mode == .Idle && (s.conn_op == .None || (s.conn_op == .CompPairQr && t != s.transport)) {
+                if s.conn_op == .CompPairQr {
+                    cancel_qr_child(mut s, mut conn_child, false)
+                }
+                if t == s.transport && s.conn_op == .None {
+                    s.conn_notice = ""
+                    return
+                }
+                s.transport = t
+                s.conn_notice = ""
+                s.qr_path = ""
+                s.comp_code = ""
+                s.pair_code = ""
+                if t == .Wifi && s.connect_addr.is_empty() && !s.last_wifi.is_empty() {
+                    s.connect_addr = s.last_wifi.clone()
+                }
+                if t == .Companion {
+                    let (paired, name) = detect_companion_status()
+                    s.comp_paired = paired
+                    s.comp_name = name
+                    if s.comp_addr.is_empty() && !s.last_companion.is_empty() {
+                        s.comp_addr = s.last_companion.clone()
+                    }
+                    s.link = if paired { .Offline } else { .Missing }
+                    s.active_wifi = ""
+                    if paired {
+                        let args: Vec<str> = []
+                        args.push("companion.py".clone())
+                        args.push("probe".clone())
+                        let addr = s.comp_addr.trim().clone()
+                        if !addr.is_empty() {
+                            args.push("--explicit".clone())
+                            args.push(addr)
+                        }
+                        begin_conn_prog(mut s, "python3", .CompProbe, move args, "Looking for phone…", false, mut conn_child, mut cmds)
+                    }
+                } else {
+                    s.link = detect(t, saved_endpoint(s))
+                    s.active_wifi = if t == .Wifi && s.link == .Ready {
+                        saved_endpoint(s)
+                    } else {
+                        ""
+                    }
+                }
+            }
+        }
+        .CompAddr(value) => s.comp_addr = value.clone()
+        .CompCode(value) => s.comp_code = value.clone()
+        .CompProbeMsg => {
+            if s.mode == .Idle && s.conn_op == .None {
+                let addr = s.comp_addr.trim().clone()
+                if !valid_companion_addr(addr) {
+                    s.conn_notice = "Enter a valid phone IP or IP:port, or leave blank for auto-detect."
+                } else {
+                    s.last_companion = addr.clone()
+                    let args: Vec<str> = []
+                    args.push("companion.py".clone())
+                    args.push("probe".clone())
+                    if !addr.is_empty() {
+                        args.push("--explicit".clone())
+                        args.push(addr)
+                    }
+                    begin_conn_prog(mut s, "python3", .CompProbe, move args, "Looking for phone…", false, mut conn_child, mut cmds)
+                }
+            }
+        }
+        .CompPairQrMsg => {
+            if s.mode == .Idle && s.conn_op == .None {
+                let addr = s.comp_addr.trim().clone()
+                if !valid_companion_addr(addr) {
+                    s.conn_notice = "Enter a valid phone IP or IP:port, or leave blank for auto-detect."
+                } else {
+                    s.last_companion = addr.clone()
+                    s.qr_path = ""
+                    let args: Vec<str> = []
+                    args.push("companion.py".clone())
+                    args.push("pair-qr".clone())
+                    args.push("--rgba-shm".clone())
+                    if !addr.is_empty() {
+                        args.push("--ip".clone())
+                        args.push(addr)
+                    }
+                    begin_conn_prog(mut s, "python3", .CompPairQr, move args, "Generating QR code…", true, mut conn_child, mut cmds)
+                }
+            }
+        }
+        .CompPairCodeMsg => {
+            if s.mode == .Idle && s.conn_op == .None {
+                let addr = s.comp_addr.trim().clone()
+                let code = s.comp_code.trim().clone()
+                if !valid_companion_addr(addr) {
+                    s.conn_notice = "Enter a valid phone IP or IP:port, or leave blank for auto-detect."
+                } else if !valid_pair_code(code) {
+                    s.conn_notice = "Enter the 6-digit code shown on PhoneCam Companion."
+                } else {
+                    s.last_companion = addr.clone()
+                    s.comp_code = ""
+                    let args: Vec<str> = []
+                    args.push("companion.py".clone())
+                    args.push("pair-code".clone())
+                    args.push("--code".clone())
+                    args.push(code)
+                    if !addr.is_empty() {
+                        args.push("--ip".clone())
+                        args.push(addr)
+                    }
+                    begin_conn_prog(mut s, "python3", .CompPairCode, move args, "Pairing with phone…", false, mut conn_child, mut cmds)
+                }
+            }
+        }
+        .CompUnpairMsg => {
+            if s.mode == .Idle && s.conn_op == .None {
+                let args: Vec<str> = []
+                args.push("companion.py".clone())
+                args.push("unpair".clone())
+                begin_conn_prog(mut s, "python3", .CompUnpair, move args, "Unpairing phone…", false, mut conn_child, mut cmds)
+            }
+        }
+        .PairAddr(value) => s.pair_addr = value.clone()
+        .PairCode(value) => s.pair_code = value.clone()
+        .ConnectAddr(value) => s.connect_addr = value.clone()
+        .SuggestPair(addr) => if s.mode == .Idle && s.conn_op == .None { s.pair_addr = addr.clone() }
+        .SuggestConnect(addr) => if s.mode == .Idle && s.conn_op == .None { s.connect_addr = addr.clone() }
+        .PairMsg => {
+            if s.mode == .Idle && s.conn_op == .None {
+                let addr = s.pair_addr.trim().clone()
+                let code = s.pair_code.trim().clone()
+                if !valid_endpoint(addr) {
+                    s.conn_notice = "Enter the pairing address as IP:port, for example 192.168.1.5:37000."
+                } else if !valid_pair_code(code) {
+                    s.conn_notice = "Enter the 6-digit pairing code shown on your phone."
+                } else {
+                    s.pair_addr = addr.clone()
+                    let args: Vec<str> = []
+                    args.push("pair".clone())
+                    args.push(addr)
+                    args.push(code)
+                    s.pair_code = ""
+                    begin_conn(mut s, .Pair, move args, "Pairing…", mut conn_child, mut cmds)
+                }
+            }
+        }
+        .ConnectMsg => {
+            if s.mode == .Idle && s.conn_op == .None {
+                let addr = s.connect_addr.trim().clone()
+                if !valid_endpoint(addr) {
+                    s.conn_notice = "Enter the Wi-Fi address as IP:port, for example 192.168.1.5:37001."
+                } else {
+                    s.connect_addr = addr.clone()
+                    s.conn_target = addr.clone()
+                    let args: Vec<str> = []
+                    args.push("connect".clone())
+                    args.push(addr)
+                    begin_conn(mut s, .Connect, move args, "Connecting over Wi-Fi…", mut conn_child, mut cmds)
+                }
+            }
+        }
+        .DisconnectMsg => {
+            if s.mode == .Idle && s.conn_op == .None {
+                let target = s.active_wifi.clone()
+                if target.is_empty() {
+                    s.conn_notice = "No Wi-Fi connection to disconnect."
+                } else {
+                    s.conn_target = target.clone()
+                    let args: Vec<str> = []
+                    args.push("disconnect".clone())
+                    args.push(target)
+                    begin_conn(mut s, .Disconnect, move args, "Disconnecting Wi-Fi…", mut conn_child, mut cmds)
+                }
+            }
+        }
+        .ScanMsg => {
+            if s.mode == .Idle && s.conn_op == .None {
+                let args: Vec<str> = []
+                args.push("mdns".clone())
+                args.push("services".clone())
+                begin_conn(mut s, .Scan, move args, "Searching Wi-Fi…", mut conn_child, mut cmds)
+            }
+        }
+        .Folder => {
+            if s.sheet { return }
+            let cmd = std.sys.command("python3")
+            std.sys.arg(mut cmd, "capture.py")
+            std.sys.arg(mut cmd, "folder")
+            try {
+                let c = std.sys.spawn_io(cmd, std.sys.SpawnOptions {
+                    stdin: .Null, stdout: .Null, stderr: .Inherit, own_group: true,
+                    detached: true, reset_sigpipe: true
+                })?
+                match c.detach() {
+                    .Ok { .. } => {}
+                    .Err { error: std.sys.IoDetachError { child: handle, .. } } => {
+                        handle.abort()
+                        s.notice = "Could not open ~/Videos/PhoneCam."
+                    }
+                }
+            } catch { std.sys.IoError { .. } => s.notice = "Could not open ~/Videos/PhoneCam." }
+        }
+        .Refresh => {
+            if s.mode == .Idle && s.conn_op == .None {
+                if s.vcam { s.vcam_dev = detect_vcam() }
+                if s.transport == .Companion {
+                    if !s.comp_paired {
+                        s.sheet = true
+                        s.conn_notice = ""
+                    } else {
+                        let args: Vec<str> = []
+                        args.push("companion.py".clone())
+                        args.push("probe".clone())
+                        let addr = s.last_companion.trim().clone()
+                        if !addr.is_empty() {
+                            args.push("--explicit".clone())
+                            args.push(addr)
+                        }
+                        begin_conn_prog(mut s, "python3", .CompProbe, move args, "Looking for phone…", false, mut conn_child, mut cmds)
+                    }
+                    return
+                }
+                let endpoint = saved_endpoint(s)
+                s.link = detect(s.transport, endpoint)
+                s.notice = ""
+                s.failed = false
+                if s.transport == .Usb {
+                    if s.sheet {
+                        s.conn_notice = if s.link == .Ready { "Connected via USB." } else { guidance(.Usb, s.link) }
+                    }
+                    return
+                }
+                if s.link == .Ready {
+                    s.active_wifi = endpoint.clone()
+                    if s.sheet { s.conn_notice = "Connected via Wi-Fi." }
+                } else {
+                    s.active_wifi = ""
+                    if endpoint.is_empty() {
+                        s.sheet = true
+                        s.conn_notice = ""
+                    } else {
+                        s.conn_target = endpoint.clone()
+                        let args: Vec<str> = []
+                        args.push("connect".clone())
+                        args.push(endpoint)
+                        begin_conn(mut s, .Connect, move args, "Reconnecting Wi-Fi…", mut conn_child, mut cmds)
+                    }
+                }
+            }
+        }
+        .Start(mode) => {
+            if s.sheet { return }
+            if s.stopping { return }
+            if s.mode == .Idle { start(mut s, mode, mut cmds, mut child) }
+            else if s.mode == mode { stop(mut s, .Idle, mut child) }
+            else if s.mode == .Preview { stop(mut s, mode, mut child) }
+        }
+        _ => {
+            if s.sheet { return }
+            if !editable(s) { return }
+            let before = preferences(s)
+            let monitor = s.monitor
+            let skip_restart = false
+            match msg {
+                .Lens(front) => s.front = front
+                .Rotate(deg) => s.rotation = deg
+                .Mic(phone) => s.phone = phone
+                .View(embedded) => s.embedded = embedded
+                .Webcam(on) => {
+                    s.vcam = on
+                    if on {
+                        s.vcam_dev = detect_vcam()
+                        if s.vcam_dev.is_empty() { skip_restart = true }
+                    }
+                }
+                .Quality(q) => s.quality = q
+                .Bitrate(rate) => s.bitrate = rate
+                .MonitorMic(m) => s.monitor = m
+                _ => return
+            }
+            if before != preferences(s) || monitor != s.monitor {
+                s.notice = ""
+                s.failed = false
+                if s.mode == .Preview && !skip_restart { stop(mut s, .Preview, mut child) }
+            }
+        }
+    }
+}
+
+test "preferences round trip without auto-playing audio" {
+    let s = State { link: .Ready, front: true, phone: false, rotation: 270,
+                    embedded: false, quality: 720, bitrate: 16, monitor: .Listen }
+    let other = State { link: .Missing }
+    restore(mut other, preferences(s))
+    assert preferences(s) == preferences(other)
+    assert other.monitor == .Meter
+    assert other.mode == .Idle
+    assert other.transport == .Usb && other.last_wifi.is_empty()
+    receive(mut other, "preview 65\nlevel 55\n")
+    assert other.clock == "01:05" && other.level == 55
+}
+
+test "restore keeps preferred meter mode without auto-listening" {
+    let s = State { link: .Ready }
+    restore(mut s, "back 0 phone 1080 8 embedded off")
+    assert s.monitor == .Off && s.embedded && !s.front && s.quality == 1080 && s.bitrate == 8
+    assert s.transport == .Usb && s.last_wifi.is_empty()
+    restore(mut s, "front 90 phone 720 4 separate meter")
+    assert s.monitor == .Meter && !s.embedded && s.front && s.quality == 720 && s.bitrate == 4
+    restore(mut s, "back 270 laptop 1080 16 embedded listen")
+    assert s.monitor == .Meter && s.phone == false && s.rotation == 270
+    s.monitor = .Listen
+    s.mode = .Preview
+    receive(mut s, "preview 4\nlevel 52\n")
+    assert s.level == 52 && s.metering
+    assert s.notice == "Preview  ·  Listening live"
+    s.monitor = .Off
+    receive(mut s, "preview 5\n")
+    assert s.notice == "Preview  ·  Mic off"
+}
+
+test "wireless preferences round trip and ignore bad saved addresses" {
+    let s = State { link: .Ready, transport: .Wifi, last_wifi: "192.168.1.5:37001", pair_code: "123456" }
+    let text = preferences(s)
+    assert text == "back 0 phone 1080 8 embedded meter wifi 192.168.1.5:37001 - novcam"
+    assert !text.contains("123456")
+    let other = State { link: .Missing }
+    restore(mut other, text)
+    assert other.transport == .Wifi && other.last_wifi == "192.168.1.5:37001" && !other.vcam
+    assert other.active_wifi.is_empty()
+    restore(mut other, "back 0 phone 1080 8 embedded meter wifi not-an-address")
+    assert other.last_wifi == "192.168.1.5:37001"
+    let fresh = State { link: .Missing }
+    restore(mut fresh, "back 0 phone 1080 8 embedded meter wifi -")
+    assert fresh.transport == .Wifi && fresh.last_wifi.is_empty() && !fresh.vcam
+    restore(mut fresh, "back 0 phone 1080 8 embedded meter usb 192.168.1.5:37001")
+    assert fresh.transport == .Usb && fresh.last_wifi == "192.168.1.5:37001"
+    let comp = State { link: .Missing, comp_code: "654321" }
+    restore(mut comp, "front 90 phone 1080 8 embedded meter companion - 192.0.2.1:42100 vcam")
+    assert comp.transport == .Companion && comp.last_companion == "192.0.2.1:42100" && comp.vcam
+    assert !preferences(comp).contains("654321")
+}
+
+test "connection results use fixed messages and never echo the pairing code" {
+    assert pair_ok("Successfully paired to 192.168.1.5:37000", true)
+    assert !pair_ok("Successfully paired to x", false)
+    assert connect_ok("connected to 192.168.1.5:37001")
+    assert connect_ok("already connected to 192.168.1.5:37001")
+    assert !connect_ok("failed to connect to 192.168.1.5:37001")
+    let failed = pair_message("Failed: Wrong password 123456", false)
+    assert failed == "Wrong pairing code. Try again."
+    assert !failed.contains("123456")
+    let s = State { link: .Missing, sheet: true, pair_code: "123456" }
+    close_sheet(mut s)
+    assert !s.sheet && s.pair_code.is_empty()
+}
+
+test "connect result only marks active_wifi when link is Ready" {
+    let offline = State { link: .Missing, sheet: true, transport: .Wifi, active_wifi: "192.168.1.5:37001" }
+    apply_connect_result(mut offline, "192.168.1.5:37002", "connected to 192.168.1.5:37002", .Offline)
+    assert offline.active_wifi.is_empty()
+    assert offline.last_wifi == "192.168.1.5:37002"
+    assert offline.sheet
+    assert offline.conn_notice == guidance(.Wifi, .Offline)
+    let ready = State { link: .Missing, sheet: true, transport: .Usb }
+    apply_connect_result(mut ready, "192.168.1.5:37002", "already connected to 192.168.1.5:37002", .Ready)
+    assert ready.transport == .Wifi && ready.active_wifi == "192.168.1.5:37002"
+    assert !ready.sheet && ready.conn_notice == "Connected via Wi-Fi."
+    let failed = State { link: .Missing, sheet: false, transport: .Wifi, active_wifi: "192.168.1.5:37001" }
+    apply_connect_result(mut failed, "192.168.1.5:37001", "failed to connect", .Missing)
+    assert failed.active_wifi.is_empty() && !failed.notice.is_empty()
+}
+
+test "session updates retain save result and timer" {
+    let s = State { link: .Ready }
+    receive(mut s, "record 71\n")
+    assert s.clock == "01:11"
+    receive(mut s, "saving\nsaved PhoneCam-a.mp4\n")
+    assert s.notice == "Saved  PhoneCam-a.mp4"
+    assert !editable(s)
+}
+
+test "embedded preview frames match the rotated camera resolution" {
+    assert preview_shape(0, 1080) == (1920u64, 1080u64)
+    assert preview_shape(180, 720) == (1280u64, 720u64)
+    assert preview_shape(90, 1080) == (1080u64, 1920u64)
+    assert preview_shape(270, 720) == (720u64, 1280u64)
+}
+
+test "cancel_qr_state clears qr and codes while optionally keeping sheet open" {
+    let s = State {
+        link: .Offline,
+        sheet: true,
+        transport: .Companion,
+        conn_op: .CompPairQr,
+        conn_target: "10.0.0.1",
+        conn_elapsed: 12u64,
+        conn_notice: "Scan this QR code with PhoneCam Companion on your phone.",
+        qr_path: "/dev/shm/phonecam-qr-abc/pair.rgba",
+        comp_code: "123456",
+        pair_code: "654321",
+    }
+    cancel_qr_state(mut s, false)
+    assert s.sheet
+    assert s.qr_path.is_empty()
+    assert s.comp_code.is_empty()
+    assert s.pair_code.is_empty()
+    assert s.conn_op == .None
+    assert s.conn_target.is_empty()
+    assert s.conn_elapsed == 0u64
+    assert s.conn_notice.is_empty()
+    s.conn_op = .CompPairQr
+    s.qr_path = "/dev/shm/phonecam-qr-xyz/pair.rgba"
+    s.comp_code = "111222"
+    cancel_qr_state(mut s, true)
+    assert !s.sheet
+    assert s.qr_path.is_empty()
+    assert s.comp_code.is_empty()
+    assert s.conn_op == .None
+}
+
+test "extract_error_line returns single safe error line or fallback" {
+    assert extract_error_line("qr /tmp/x\nerror Phone unreachable.\n", "fallback") == "Phone unreachable."
+    assert extract_error_line("error 123456\n", "fallback") == "fallback"
+    assert extract_error_line("no error here", "fallback") == "fallback"
+}

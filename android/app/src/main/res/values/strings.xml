@@ -1,0 +1,137 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">PhoneCam Companion</string>
+    <string name="app_title">PhoneCam</string>
+    <string name="subtitle">Encrypted Wi-Fi &amp; Hotspot camera link</string>
+    <string name="tile_label">PhoneCam</string>
+    <string name="tile_state_off">Off</string>
+    <string name="tile_state_listening">Listening</string>
+    <string name="tile_state_live">Live</string>
+    <string name="tile_state_live_res">Live · %1$dp</string>
+    <string name="status_stopped">Stopped</string>
+    <string name="status_listening">Listening on port %1$d</string>
+    <string name="status_connected">Connected to %1$s</string>
+    <string name="status_streaming">Streaming to %1$s</string>
+    <string name="status_pill_stopped">Off</string>
+    <string name="status_pill_listening">Listening</string>
+    <string name="status_pill_live">Live</string>
+
+    <!-- Navigation -->
+    <string name="nav_studio">Studio</string>
+    <string name="nav_connect">Connect</string>
+    <string name="onboarding_nudge">Pair your laptop once to go wireless</string>
+
+    <!-- Top bar -->
+    <string name="action_top_start">Start</string>
+    <string name="action_top_stop">Stop</string>
+    <string name="cd_dim_screen">Dim screen (OLED blackout)</string>
+    <string name="cd_error_dismiss">Dismiss error</string>
+
+    <!-- Viewfinder -->
+    <string name="label_viewfinder">Viewfinder</string>
+    <string name="viewfinder_idle">Ready to stream to your laptop</string>
+    <string name="viewfinder_listening">Listening · start camera on your laptop</string>
+    <string name="viewfinder_audio_only">Audio-only stream active</string>
+    <string name="viewfinder_hidden">Preview hidden to save battery</string>
+    <string name="viewfinder_tap_show">Show preview</string>
+    <string name="viewfinder_badge_live">LIVE · %1$s</string>
+    <string name="viewfinder_badge_live_res">LIVE · %1$dp</string>
+    <string name="viewfinder_look_badge_fmt">%1$s · %2$d%%</string>
+    <string name="viewfinder_compare_label">Compare</string>
+    <string name="viewfinder_compare_original">Original</string>
+
+    <!-- Studio Looks -->
+    <string name="label_looks">Studio Looks</string>
+    <string name="look_natural">Natural</string>
+    <string name="look_balanced">Balanced</string>
+    <string name="look_clean">Clean</string>
+    <string name="look_soft_skin">Soft Skin</string>
+    <string name="look_warm">Warm</string>
+    <string name="look_cinema">Cinema</string>
+    <string name="look_bw">B&amp;W</string>
+    <string name="look_adjust_hint">Live GPU grade &amp; gentle skin smoothing with minimal battery impact.</string>
+    <string name="action_reset">Reset</string>
+    <string name="label_intensity">Intensity</string>
+    <string name="label_warmth">Warmth</string>
+    <string name="label_brightness">Brightness</string>
+    <string name="label_vignette">Vignette</string>
+    <string name="label_cool_side">Cool</string>
+    <string name="label_warm_side">Warm</string>
+    <string name="fmt_percent">%1$d%%</string>
+    <string name="fmt_signed_int">%1$s%2$d</string>
+
+    <!-- Focused trays -->
+    <string name="tray_camera">Camera</string>
+    <string name="tray_adjust">Adjust</string>
+    <string name="label_controls">Camera Controls</string>
+    <string name="controls_badge_live">Live</string>
+    <string name="controls_badge_idle">Idle</string>
+    <string name="controls_badge_audio">Audio only</string>
+    <string name="label_zoom">Zoom</string>
+    <string name="label_exposure">EV</string>
+    <string name="label_torch">Torch</string>
+    <string name="label_ae_af_lock">AE/AF</string>
+    <string name="label_grid">Grid</string>
+    <string name="label_mirror">Mirror</string>
+    <string name="label_preview_show">Preview</string>
+    <string name="label_preview_hide">Hidden</string>
+    <string name="action_show">Show</string>
+    <string name="action_hide">Hide</string>
+    <string name="zoom_preset_05">0.5×</string>
+    <string name="zoom_preset_1">1×</string>
+    <string name="zoom_preset_2">2×</string>
+    <string name="zoom_value_fmt">%1$.1f×</string>
+    <string name="ev_value_fmt">%1$s EV</string>
+
+    <!-- Telemetry ribbon -->
+    <string name="telemetry_res_fps_fmt">%1$dp · %2$d fps</string>
+    <string name="telemetry_bitrate_fmt">%1$d Mbps</string>
+    <string name="telemetry_drops_fmt">%1$d drop</string>
+    <string name="telemetry_battery_fmt">%1$d%%</string>
+    <string name="telemetry_temp_fmt">%1$d°C</string>
+    <string name="telemetry_rtt_fmt">RTT %1$d ms</string>
+    <string name="telemetry_dash">—</string>
+
+    <!-- Connect tab -->
+    <string name="label_connection">Server &amp; Auto-Connect</string>
+    <string name="label_addresses">Local addresses</string>
+    <string name="label_addresses_hint">Tap to copy</string>
+    <string name="addresses_none">No active IPv4 network detected</string>
+    <string name="copied_address">Copied %1$s</string>
+    <string name="label_fingerprint">Phone ID · %1$s</string>
+    <string name="label_auto_listen">Auto-listen on app open</string>
+    <string name="desc_auto_listen">Start listening automatically when opened</string>
+    <string name="hotspot_tip">Works on Mobile Hotspot and Wi-Fi — no USB debugging needed.</string>
+    <string name="label_pairing">Pair New Laptop</string>
+    <string name="label_paired_laptops">Paired Laptops</string>
+    <string name="paired_empty">No laptops paired yet. Pair once over QR or 6-digit code.</string>
+    <string name="action_start_server">Start listening</string>
+    <string name="action_stop_server">Stop</string>
+    <string name="action_pair_qr">Pair via QR</string>
+    <string name="action_pair_code">6-digit code</string>
+    <string name="action_cancel_pairing">Cancel pairing</string>
+    <string name="action_unpair">Unpair</string>
+    <string name="action_dim_screen">Dim</string>
+    <string name="unpair_confirm_title">Unpair laptop?</string>
+    <string name="unpair_confirm_message">Remove %1$s? You will need to pair again to reconnect from this laptop.</string>
+
+    <!-- OLED blackout -->
+    <string name="dim_hint">Tap anywhere or press Back to wake</string>
+    <string name="dim_status_rec">REC %1$s · %2$s · %3$s · %4$s</string>
+    <string name="dim_status_rec_nolook">REC %1$s · %2$s · %3$s</string>
+    <string name="dim_status_listening">Listening · %1$s</string>
+    <string name="dim_status_standby">Standby · %1$s</string>
+
+    <!-- Misc -->
+    <string name="qr_hint">Point at the QR code shown in PhoneCam on your laptop.</string>
+    <string name="qr_invalid">Not a PhoneCam pairing QR code</string>
+    <string name="qr_camera_error">Unable to open rear camera for QR scanning.</string>
+    <string name="cancel">Cancel</string>
+    <string name="notif_channel_name">PhoneCam Streaming Service</string>
+    <string name="notif_channel_desc">Shows when PhoneCam is listening for or streaming to a paired laptop.</string>
+    <string name="notif_title">PhoneCam Companion</string>
+    <string name="notif_stop">Stop</string>
+    <string name="pair_code_waiting">Enter this code in PhoneCam on your laptop (%1$ds left)</string>
+    <string name="pair_qr_waiting">Waiting for %1$s to connect (%2$ds left)</string>
+    <string name="perm_required">Camera and microphone permissions are required to start the companion server.</string>
+</resources>

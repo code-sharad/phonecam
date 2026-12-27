@@ -1,0 +1,527 @@
+namespace phonecam
+
+@derive(Copy, Eq) enum Transport { Usb, Wifi, Companion }
+@derive(Copy, Eq) enum Link { Missing, Locked, Offline, Multiple, Ready, Error }
+
+struct MdnsHints {
+    pair: Vec<str>
+    connect: Vec<str>
+}
+
+fn parse(list: str) -> Link {
+    let status = Link.Missing
+    for line in list.lines() {
+        if !line.contains(" usb:") { continue }
+        if status != .Missing { return .Multiple }
+        status = if line.contains(" unauthorized ") { .Locked }
+            else if line.contains(" device ") { .Ready }
+            else { .Offline }
+    }
+    status
+}
+
+fn parse_wifi(list: str, endpoint: str) -> Link {
+    if !valid_endpoint(endpoint) { return .Missing }
+    let status = Link.Missing
+    let matches = 0u64
+    for line in list.lines() {
+        if line.contains(" usb:") { continue }
+        let parts = std.text.split_whitespace(line)
+        if parts.len() < 2u64 { continue }
+        if parts[0] != endpoint { continue }
+        matches += 1u64
+        status = if parts[1] == "unauthorized" { .Locked }
+            else if parts[1] == "device" { .Ready }
+            else { .Offline }
+    }
+    if matches > 1u64 { return .Multiple }
+    status
+}
+
+fn parse_transport(list: str, transport: Transport, endpoint: str) -> Link {
+    match transport {
+        .Usb => parse(list)
+        .Wifi => parse_wifi(list, endpoint)
+        .Companion => .Missing
+    }
+}
+
+fn valid_companion_addr(addr: str) -> bool {
+    addr.is_empty() || valid_host(addr) || valid_endpoint(addr)
+}
+
+fn json_str_val(text: str, key: str) -> str {
+    let needle = "\"$key\":\""
+    let start = try { text.find(needle)? + needle.len() } catch { NotFound => return "" }
+    if start >= text.len() { return "" }
+    let tail = text[start..text.len()]
+    let rel_end = try { tail.find("\"")? } catch { NotFound => return "" }
+    tail[0..rel_end].clone()
+}
+
+fn parse_companion_status(text: str) -> (bool, str, str) {
+    let paired = text.contains("\"paired\":true")
+    let name = json_str_val(text, "name")
+    let ip = json_str_val(text, "ip")
+    (paired, name, ip)
+}
+
+fn parse_companion_probe(text: str) -> (Link, bool, str, str) {
+    let state = json_str_val(text, "state")
+    let name = json_str_val(text, "name")
+    let ip = json_str_val(text, "ip")
+    if state == "ready" { (.Ready, true, name, ip) }
+    else if state == "unpaired" { (.Missing, false, "", "") }
+    else if state == "missing" { (.Offline, true, name, ip) }
+    else { (.Error, !name.is_empty(), name, ip) }
+}
+
+fn detect_companion_status() -> (bool, str) needs { std.sys.Process } {
+    let cmd = std.sys.command("python3")
+    std.sys.arg(mut cmd, "companion.py")
+    std.sys.arg(mut cmd, "status")
+    cmd.timeout_ns = 2_000_000_000u64
+    try {
+        let result = std.sys.Process.run(cmd)?
+        let (paired, name, _) = parse_companion_status(result.stdout)
+        (paired, name)
+    } catch {
+        std.sys.IoError { .. } => (false, "")
+        std.sys.Nonzero { .. } => (false, "")
+    }
+}
+
+fn detect_companion_probe(explicit: str) -> (Link, bool, str, str) needs { std.sys.Process } {
+    let cmd = std.sys.command("python3")
+    std.sys.arg(mut cmd, "companion.py")
+    std.sys.arg(mut cmd, "probe")
+    if !explicit.is_empty() {
+        std.sys.arg(mut cmd, "--explicit")
+        std.sys.arg(mut cmd, explicit)
+    }
+    std.sys.arg(mut cmd, "--timeout")
+    std.sys.arg(mut cmd, "1.5")
+    cmd.timeout_ns = 4_000_000_000u64
+    try {
+        let result = std.sys.Process.run(cmd)?
+        parse_companion_probe(result.stdout)
+    } catch {
+        std.sys.IoError { .. } => (.Error, false, "", "")
+        std.sys.Nonzero { .. } => (.Error, false, "", "")
+    }
+}
+
+fn parse_vcam_output(text: str) -> str {
+    let trimmed = text.trim()
+    if !trimmed.starts_with("/dev/video") || trimmed.len() <= 10u64 { return "" }
+    let tail = trimmed[10..trimmed.len()]
+    if !all_digits(tail) { return "" }
+    trimmed.clone()
+}
+
+fn detect_vcam() -> str needs { std.sys.Process } {
+    let cmd = std.sys.command("python3")
+    std.sys.arg(mut cmd, "capture.py")
+    std.sys.arg(mut cmd, "vcam")
+    cmd.timeout_ns = 2_000_000_000u64
+    try {
+        let result = std.sys.Process.run(cmd)?
+        parse_vcam_output(result.stdout)
+    } catch {
+        std.sys.IoError { .. } => ""
+        std.sys.Nonzero { .. } => ""
+    }
+}
+
+fn all_digits(s: str) -> bool {
+    if s.is_empty() { return false }
+    for c in s.chars() {
+        if c < 48u32 || c > 57u32 { return false }
+    }
+    true
+}
+
+fn valid_pair_code(code: str) -> bool {
+    code.len() == 6u64 && all_digits(code)
+}
+
+fn valid_host(host: str) -> bool {
+    if host.is_empty() || host.len() > 253u64 { return false }
+    if host.starts_with(".") || host.ends_with(".") || host.contains("..") { return false }
+    for c in host.chars() {
+        let ok = (c >= 48u32 && c <= 57u32) || (c >= 65u32 && c <= 90u32)
+            || (c >= 97u32 && c <= 122u32) || c == 45u32 || c == 46u32
+        if !ok { return false }
+    }
+    let labels = host.split(".")
+    let all_numeric = true
+    for label in labels {
+        if label.is_empty() || label.len() > 63u64
+            || label.starts_with("-") || label.ends_with("-") { return false }
+        for c in label.chars() {
+            if c < 48u32 || c > 57u32 { all_numeric = false }
+        }
+    }
+    if all_numeric {
+        if labels.len() != 4u64 { return false }
+        for label in labels {
+            if label.len() > 1u64 && label.starts_with("0") { return false }
+            let n = try { std.num.parse_u64(label)? } catch {
+                std.Malformed { .. } => return false
+                std.Overflow { .. } => return false
+            }
+            if n > 255u64 { return false }
+        }
+    }
+    true
+}
+
+fn valid_endpoint(endpoint: str) -> bool {
+    if endpoint.is_empty() || endpoint.len() > 300u64 { return false }
+    let parts = endpoint.split(":")
+    if parts.len() != 2u64 { return false }
+    let host = parts[0]
+    let port = parts[1]
+    if !valid_host(host) { return false }
+    if port.is_empty() || port.len() > 5u64 || !all_digits(port) { return false }
+    if port.len() > 1u64 && port.starts_with("0") { return false }
+    let n = try { std.num.parse_u64(port)? } catch {
+        std.Malformed { .. } => return false
+        std.Overflow { .. } => return false
+    }
+    n >= 1u64 && n <= 65535u64
+}
+
+fn parse_mdns(text: str) -> MdnsHints {
+    let pair: Vec<str> = []
+    let connect: Vec<str> = []
+    for line in text.lines() {
+        let parts = std.text.split_whitespace(line)
+        if parts.len() < 3u64 { continue }
+        let kind = 0u64
+        let addr = ""
+        for i in 0..parts.len() {
+            let p = parts[i]
+            if p.contains("_adb-tls-pairing") { kind = 1u64 }
+            else if p.contains("_adb-tls-connect") { kind = 2u64 }
+            if valid_endpoint(p) { addr = p.clone() }
+        }
+        if addr.is_empty() || kind == 0u64 { continue }
+        if kind == 1u64 {
+            let seen = false
+            for existing in pair { if existing == addr { seen = true } }
+            if !seen { pair.push(addr.clone()) }
+        } else {
+            let seen = false
+            for existing in connect { if existing == addr { seen = true } }
+            if !seen { connect.push(addr.clone()) }
+        }
+    }
+    MdnsHints { pair: move pair, connect: move connect }
+}
+
+fn detect(transport: Transport, endpoint: str) -> Link needs { std.sys.Process } {
+    if transport == .Companion {
+        let (paired, _) = detect_companion_status()
+        return if paired { .Offline } else { .Missing }
+    }
+    let cmd = std.sys.command("adb")
+    std.sys.arg(mut cmd, "devices")
+    std.sys.arg(mut cmd, "-l")
+    cmd.timeout_ns = 2_000_000_000u64
+    try {
+        let result = std.sys.Process.run(cmd)?
+        parse_transport(result.stdout, transport, endpoint)
+    } catch {
+        std.sys.IoError { .. } => .Error
+        std.sys.Nonzero { .. } => .Error
+    }
+}
+
+fn guidance(transport: Transport, link: Link) -> str {
+    if transport == .Companion {
+        return match link {
+            .Ready => "Connected via Companion (mTLS)"
+            .Missing => "Open Phone connection to pair your phone."
+            .Offline => "Open PhoneCam Companion on your phone."
+            .Locked => "Unlock your phone and open PhoneCam Companion."
+            .Multiple => "Check Companion connection."
+            .Error => "Could not run companion worker. Check Python and OpenSSL."
+        }
+    }
+    match link {
+        .Missing => if transport == .Wifi {
+            "Connect your phone over Wi-Fi."
+        } else {
+            "Connect your phone using a USB data cable."
+        }
+        .Locked => if transport == .Wifi {
+            "Unlock your phone and allow wireless debugging."
+        } else {
+            "Unlock your phone and allow USB debugging."
+        }
+        .Offline => if transport == .Wifi {
+            "Reconnect Wi-Fi debugging for this phone."
+        } else {
+            "Reconnect the phone and check USB permissions."
+        }
+        .Multiple => if transport == .Wifi {
+            "More than one wireless debugging entry matched."
+        } else {
+            "Leave just one Android phone connected by USB."
+        }
+        .Ready => if transport == .Wifi { "Connected via Wi-Fi" } else { "Connected via USB" }
+        .Error => "Could not run adb. Check Android platform tools."
+    }
+}
+
+priv fn preview(front: bool, transport: Transport, endpoint: str) -> std.sys.IoChild
+    needs { std.sys.Process } fails { std.sys.IoError } {
+    let cmd = std.sys.command("scrcpy")
+    if transport == .Wifi {
+        std.sys.arg(mut cmd, "--serial")
+        std.sys.arg(mut cmd, endpoint)
+    } else {
+        std.sys.arg(mut cmd, "--select-usb")
+    }
+    std.sys.arg(mut cmd, "--video-source=camera")
+    std.sys.arg(mut cmd, if front { "--camera-facing=front" } else { "--camera-facing=back" })
+    std.sys.arg(mut cmd, "--camera-size=1920x1080")
+    std.sys.arg(mut cmd, "--camera-fps=30")
+    std.sys.arg(mut cmd, "--no-audio")
+    std.sys.arg(mut cmd, "--window-title=PhoneCam Preview")
+    std.sys.arg(mut cmd, "--time-limit=7")
+    std.sys.arg(mut cmd, "--print-fps")
+    std.sys.spawn_io(cmd, std.sys.SpawnOptions {
+        stdin: .Null, stdout: .Inherit, stderr: .Inherit, own_group: true, reset_sigpipe: true
+    })?
+}
+
+fn update_image(mut r: ui.app.Runner<ui.app.Main, Msg>, mut s: State) needs { std.sys.Fs, ui.WindowHost } {
+    let old = s.image
+    if !s.embedded || s.stopping || s.source.is_empty() || (s.mode != .Preview && s.mode != .Record) {
+        s.last_frame_seq = ""
+        if !old.is_none() {
+            let _ = r.with_window(ui.app.MAIN, |mut w| { w.release_image(old) })
+            s.image = ui.ImageId.none()
+            r.invalidate(ui.app.MAIN)
+        }
+        return
+    }
+    if !s.frame_due { return }
+    s.frame_due = false
+    let next_seq = try {
+        std.sys.Fs.read_text("${s.source}/frame_seq")?.trim().clone()
+    } catch {
+        std.sys.IoError { .. } => ""
+        std.Malformed { .. } => ""
+    }
+    if !old.is_none() && !next_seq.is_empty() && next_seq == s.last_frame_seq { return }
+    let pixels = try { std.sys.Fs.read("${s.source}/frame")? } catch {
+        std.sys.IoError { .. } => return
+    }
+    let (width, height) = preview_shape(s.rotation, s.quality)
+    if pixels.len() != width * height * 4 { return }
+    let image = old
+    let _ = r.with_window(ui.app.MAIN, |mut w| {
+        image = w.replace_image(old, pixels, width, height)
+    })
+    s.image = image
+    if !next_seq.is_empty() { s.last_frame_seq = next_seq }
+    r.invalidate(ui.app.MAIN)
+}
+
+fn update_qr_image(mut r: ui.app.Runner<ui.app.Main, Msg>, mut s: State) needs { std.sys.Fs, ui.WindowHost } {
+    let old = s.qr_image
+    if !s.sheet || s.transport != .Companion || s.qr_path.is_empty() || !s.qr_path.starts_with("/dev/shm/phonecam-qr-") {
+        if !old.is_none() {
+            let _ = r.with_window(ui.app.MAIN, |mut w| { w.release_image(old) })
+            s.qr_image = ui.ImageId.none()
+            r.invalidate(ui.app.MAIN)
+        }
+        return
+    }
+    if !old.is_none() { return }
+    let pixels = try { std.sys.Fs.read(s.qr_path)? } catch {
+        std.sys.IoError { .. } => return
+    }
+    let size = s.qr_size
+    if pixels.len() != size * size * 4 { return }
+    let image = old
+    let _ = r.with_window(ui.app.MAIN, |mut w| {
+        image = w.replace_image(old, pixels, size, size)
+    })
+    s.qr_image = image
+    r.invalidate(ui.app.MAIN)
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, ui.WindowHost } {
+        let s = State { link: .Missing }
+        let home = std.sys.Env.var("HOME") ?? "."
+        let base = std.sys.Env.var("XDG_STATE_HOME") ?? "$home/.local/state"
+        let dir = "$base/phonecam"
+        load_settings(mut s, dir)
+        if s.vcam { s.vcam_dev = detect_vcam() }
+        if s.transport == .Companion {
+            let (paired, name) = detect_companion_status()
+            s.comp_paired = paired
+            s.comp_name = name
+            s.link = if paired { .Offline } else { .Missing }
+        } else {
+            let endpoint = if s.transport == .Wifi { s.last_wifi.clone() } else { "" }
+            s.link = detect(s.transport, endpoint)
+            if s.transport == .Wifi && s.link == .Ready { s.active_wifi = endpoint.clone() }
+        }
+        if !s.last_wifi.is_empty() { s.connect_addr = s.last_wifi.clone() }
+        if !s.last_companion.is_empty() { s.comp_addr = s.last_companion.clone() }
+        if std.sys.Env.arg(0) is .Some(arg) {
+            if arg == "--status" {
+                if s.transport == .Companion {
+                    let (link, _, _, _) = detect_companion_probe(s.last_companion)
+                    s.link = link
+                }
+                std.sys.Stdio.eprintln(guidance(s.transport, s.link))
+                return if s.link == .Ready { 0u8 } else { 1u8 }
+            }
+            if s.transport == .Companion {
+                std.sys.Stdio.eprintln("Use the PhoneCam window for Companion mode.")
+                return 2u8
+            }
+            let endpoint = if s.transport == .Wifi { s.last_wifi.clone() } else { "" }
+            if s.link != .Ready {
+                std.sys.Stdio.eprintln(guidance(s.transport, s.link))
+                return 1u8
+            }
+            if arg == "--test-front" || arg == "--test-rear" {
+                return try {
+                    let process = preview(arg == "--test-front", s.transport, endpoint)?
+                    let exit = process.wait()?
+                    if exit == (std.sys.Exit.Code { code: 0u8 }) { 0u8 } else { 1u8 }
+                } catch {
+                    std.sys.IoError { .. } => { std.sys.Stdio.eprintln("Cannot run scrcpy."); 1u8 }
+                }
+            }
+            std.sys.Stdio.eprintln("Usage: phonecam [--status | --test-rear | --test-front]")
+            return 2u8
+        }
+        let child: Option<std.sys.IoChild> = .None
+        let conn_child: Option<std.sys.IoChild> = .None
+        defer { if move child is .Some(c) { finish(move c) } }
+        defer { if move conn_child is .Some(c) { c.abort() } }
+        let saved = preferences(s)
+        let r = ui.app.Runner.open<ui.app.Main, Msg>()
+        defer r.close()
+        let booted = false
+        while r.next(mut s,
+            |_state, mut sh| { sh.window(ui.app.MAIN, "PhoneCam", 1040.0, 600.0) },
+            |_id, state, mut v| { draw(state, mut v) },
+            |mut state, move msg, mut cmds| {
+                update(mut state, move msg, mut cmds, mut child, mut conn_child)
+            }) {
+            if !booted {
+                booted = true
+                let need_wifi_boot = s.transport == .Wifi && !s.last_wifi.is_empty() && s.link != .Ready
+                let need_comp_boot = s.transport == .Companion && s.comp_paired
+                if need_wifi_boot || need_comp_boot {
+                    let _ = ui.app.Runner.send(mut r, mut s, ui.app.MAIN, .Boot,
+                        |mut state, move msg, mut cmds| {
+                            update(mut state, move msg, mut cmds, mut child, mut conn_child)
+                        })
+                }
+            }
+            let current = preferences(s)
+            if current != saved {
+                saved = current.clone()
+                if !save_settings(dir, current) { s.notice = "Could not save preferences." }
+            }
+            update_image(mut r, mut s)
+            update_qr_image(mut r, mut s)
+        }
+        0u8
+    }
+}
+
+test "USB only, one authorized phone required" {
+    assert parse("emulator-5554 device product:sdk") == .Missing
+    assert parse("phone    unauthorized usb:3-4 transport_id:1") == .Locked
+    assert parse("phone    device usb:3-4 model:SM_M566B") == .Ready
+    assert parse("a device usb:1\nb device usb:2") == .Multiple
+}
+
+test "wireless status matches only the selected endpoint" {
+    let endpoint = "192.168.1.5:37001"
+    assert parse_wifi("$endpoint\tdevice product:p transport_id:4", endpoint) == .Ready
+    assert parse_wifi("192.168.1.5:37001 unauthorized transport_id:4", endpoint) == .Locked
+    assert parse_wifi("192.168.1.5:37001 offline transport_id:4", endpoint) == .Offline
+    assert parse_wifi("192.168.1.6:37001 device transport_id:4", endpoint) == .Missing
+    assert parse_wifi("phone device usb:1-1 transport_id:1", endpoint) == .Missing
+    assert parse_wifi("emulator-5554 device product:sdk", endpoint) == .Missing
+    assert parse_transport("$endpoint device", .Wifi, endpoint) == .Ready
+    assert guidance(.Wifi, .Ready) == "Connected via Wi-Fi"
+    assert guidance(.Usb, .Ready) == "Connected via USB"
+}
+
+test "wireless addresses and pairing codes are validated strictly" {
+    assert valid_endpoint("192.168.1.5:37001")
+    assert valid_endpoint("phone.local:5555")
+    assert valid_endpoint("10.0.0.2:1")
+    assert valid_endpoint("10.0.0.2:65535")
+    assert !valid_endpoint("")
+    assert !valid_endpoint("192.168.1.5")
+    assert !valid_endpoint("192.168.1.5:")
+    assert !valid_endpoint(":5555")
+    assert !valid_endpoint("192.168.1.5:0")
+    assert !valid_endpoint("192.168.1.5:05555")
+    assert !valid_endpoint("192.168.01.5:5555")
+    assert !valid_endpoint("192.168.1.5:65536")
+    assert !valid_endpoint("192.168.1.5:99999")
+    assert !valid_endpoint("192.168.1.5:55a5")
+    assert !valid_endpoint("192.168.1.999:5555")
+    assert !valid_endpoint("300.1.1.1:5555")
+    assert !valid_endpoint("192.168.1:5555")
+    assert !valid_endpoint("http://192.168.1.5:5555")
+    assert !valid_endpoint("192.168.1.5:5555 or 192.168.1.6:5555")
+    assert !valid_endpoint("-phone.local:5555")
+    assert !valid_endpoint("phone..local:5555")
+    assert !valid_endpoint("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa.local:5555")
+    assert valid_endpoint("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa.local:5555")
+    assert valid_pair_code("123456")
+    assert !valid_pair_code("12345")
+    assert !valid_pair_code("1234567")
+    assert !valid_pair_code("12345a")
+    assert !valid_pair_code(" 12345")
+}
+
+test "mdns output yields pairing and connect addresses" {
+    let text = "List of discovered mdns services\nadb-R58-abc\t_adb-tls-pairing._tcp\t192.168.1.5:37000\nadb-R58-abc\t_adb-tls-connect._tcp\t192.168.1.5:37001\nadb-R58-abc\t_adb-tls-connect._tcp\t192.168.1.5:37001\njunk\t_adb-tls-connect._tcp\tnot-an-address\n"
+    let hints = parse_mdns(text)
+    assert hints.pair.len() == 1u64 && hints.pair[0] == "192.168.1.5:37000"
+    assert hints.connect.len() == 1u64 && hints.connect[0] == "192.168.1.5:37001"
+}
+
+test "companion status and probe JSON parsing" {
+    let (paired, name, _) = parse_companion_status("{\"paired\":true,\"device\":{\"name\":\"SM_M566B\"}}")
+    assert paired && name == "SM_M566B"
+    let (unpaired, _, _) = parse_companion_status("{\"paired\":false,\"device\":null}")
+    assert !unpaired
+    let (ready, p2, n2, ip2) = parse_companion_probe("{\"state\":\"ready\",\"name\":\"SM_M566B\",\"ip\":\"192.0.2.1\",\"port\":42100}")
+    assert ready == .Ready && p2 && n2 == "SM_M566B" && ip2 == "192.0.2.1"
+    let (miss, p3, _, _) = parse_companion_probe("{\"state\":\"missing\",\"name\":\"SM_M566B\"}")
+    assert miss == .Offline && p3
+    let (gone, p4, _, _) = parse_companion_probe("{\"state\":\"unpaired\"}")
+    assert gone == .Missing && !p4
+    assert valid_companion_addr("")
+    assert valid_companion_addr("192.0.2.1")
+    assert valid_companion_addr("192.0.2.1:42100")
+    assert !valid_companion_addr("192.0.2.1:0")
+}
+
+test "virtual camera output parser accepts only /dev/videoN" {
+    assert parse_vcam_output("/dev/video2\n") == "/dev/video2"
+    assert parse_vcam_output("  /dev/video10  ") == "/dev/video10"
+    assert parse_vcam_output("") == ""
+    assert parse_vcam_output("/dev/video") == ""
+    assert parse_vcam_output("/dev/video2x") == ""
+    assert parse_vcam_output("/tmp/video2") == ""
+}

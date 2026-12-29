@@ -200,6 +200,37 @@ object Protocol {
     }
 
     /**
+     * Validates a PhoneCam clockwise rotation angle. Strictly accepts 0, 90, 180, or 270.
+     */
+    fun sanitizeRotation(raw: Int?): Int? =
+        if (raw == 0 || raw == 90 || raw == 180 || raw == 270) raw else null
+
+    /**
+     * True when two valid rotations share the same output dimensions (0<->180 or 90<->270).
+     */
+    fun isSameRotationParity(a: Int, b: Int): Boolean =
+        ((a % 180) + 180) % 180 == ((b % 180) + 180) % 180
+
+    /**
+     * Maps Android OrientationEventListener degrees (0=portrait upright, 90=left edge up,
+     * 180=upside down, 270=right edge up; -1=unknown) into PhoneCam rotation (0=landscape
+     * top-left, 90=portrait upright, 180=landscape top-right, 270=portrait upside-down)
+     * using a +/-28 degree acceptance window around each cardinal angle to avoid jitter.
+     */
+    fun mapDeviceOrientationToRotation(orientationDeg: Int, currentRotation: Int): Int {
+        if (orientationDeg < 0) return currentRotation
+        val norm = ((orientationDeg % 360) + 360) % 360
+        val cardinal = when {
+            norm <= 28 || norm >= 332 -> 0
+            norm in 62..118 -> 90
+            norm in 152..208 -> 180
+            norm in 242..298 -> 270
+            else -> return currentRotation
+        }
+        return (cardinal + 90) % 360
+    }
+
+    /**
      * Builds the `camera_state` JSON payload describing hardware capabilities and active settings.
      */
     fun buildCameraStateJson(
@@ -217,10 +248,14 @@ object Protocol {
         aeAfLocked: Boolean,
         mirrorFront: Boolean,
         look: StudioLook.Params,
+        rotation: Int = 0,
+        autoRotate: Boolean = false,
+        requestedRotation: Int? = null,
         includeType: Boolean = true,
     ): JSONObject {
         val clampedLook = look.clamped()
         val safeStep = if (exposureStep.isFinite() && exposureStep > 0f) exposureStep else (1f / 3f)
+        val safeRot = sanitizeRotation(rotation) ?: 0
         val obj = JSONObject()
         if (includeType) obj.put("type", "camera_state")
         obj.put("source", source)
@@ -236,6 +271,8 @@ object Protocol {
             .put("focus_supported", focusSupported)
             .put("ae_af_locked", aeAfLocked)
             .put("mirror_front", mirrorFront)
+            .put("rotation", safeRot)
+            .put("auto_rotate", autoRotate)
             .put(
                 "look",
                 JSONObject()
@@ -245,6 +282,9 @@ object Protocol {
                     .put("warmth", clampedLook.warmth.toDouble())
                     .put("vignette", clampedLook.vignette.toDouble()),
             )
+        if (requestedRotation != null) {
+            sanitizeRotation(requestedRotation)?.let { obj.put("requested_rotation", it) }
+        }
         return obj
     }
 

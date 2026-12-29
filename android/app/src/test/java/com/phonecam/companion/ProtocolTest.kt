@@ -203,4 +203,61 @@ class ProtocolTest {
         assertTrue(embedded.getBoolean("torch"))
         assertEquals(1.0 / 3.0, embedded.getDouble("exposure_step"), 1e-5)
     }
+
+    @Test
+    fun rotationHelpersValidateParityAndOrientationDeadbands() {
+        assertEquals(0, Protocol.sanitizeRotation(0))
+        assertEquals(90, Protocol.sanitizeRotation(90))
+        assertEquals(180, Protocol.sanitizeRotation(180))
+        assertEquals(270, Protocol.sanitizeRotation(270))
+        assertNull(Protocol.sanitizeRotation(45))
+        assertNull(Protocol.sanitizeRotation(-90))
+        assertNull(Protocol.sanitizeRotation(360))
+        assertNull(Protocol.sanitizeRotation(null))
+
+        assertTrue(Protocol.isSameRotationParity(0, 180))
+        assertTrue(Protocol.isSameRotationParity(90, 270))
+        assertFalse(Protocol.isSameRotationParity(0, 90))
+        assertFalse(Protocol.isSameRotationParity(180, 270))
+
+        // Unknown / flat phone keeps current rotation.
+        assertEquals(0, Protocol.mapDeviceOrientationToRotation(-1, 0))
+        assertEquals(180, Protocol.mapDeviceOrientationToRotation(-1, 180))
+
+        // Cardinal mappings (device orientation + 90 deg -> PhoneCam upright angle).
+        assertEquals(90, Protocol.mapDeviceOrientationToRotation(0, 0))     // portrait upright
+        assertEquals(90, Protocol.mapDeviceOrientationToRotation(355, 0))   // wrap near 0
+        assertEquals(180, Protocol.mapDeviceOrientationToRotation(90, 0))   // landscape top-right
+        assertEquals(270, Protocol.mapDeviceOrientationToRotation(180, 0))  // portrait upside-down
+        assertEquals(0, Protocol.mapDeviceOrientationToRotation(270, 90))   // landscape top-left
+
+        // Diagonal deadbands (29..61, 119..151, 209..241, 299..331) retain current rotation.
+        assertEquals(0, Protocol.mapDeviceOrientationToRotation(45, 0))
+        assertEquals(90, Protocol.mapDeviceOrientationToRotation(135, 90))
+        assertEquals(180, Protocol.mapDeviceOrientationToRotation(225, 180))
+        assertEquals(270, Protocol.mapDeviceOrientationToRotation(315, 270))
+
+        val obj = Protocol.buildCameraStateJson(
+            source = "phone",
+            zoomRatio = 1f,
+            minZoom = 1f,
+            maxZoom = 8f,
+            torchSupported = false,
+            torchEnabled = false,
+            exposureEv = 0,
+            exposureMin = -4,
+            exposureMax = 4,
+            exposureStep = 0.25f,
+            focusSupported = true,
+            aeAfLocked = false,
+            mirrorFront = true,
+            look = StudioLook.Params(),
+            rotation = 180,
+            autoRotate = true,
+            requestedRotation = 90,
+        )
+        assertEquals(180, obj.getInt("rotation"))
+        assertTrue(obj.getBoolean("auto_rotate"))
+        assertEquals(90, obj.getInt("requested_rotation"))
+    }
 }

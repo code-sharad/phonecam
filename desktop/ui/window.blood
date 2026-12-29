@@ -242,6 +242,32 @@ fn camera_controls_body(s: State, mut v: ui.View<Msg>, width: f32) {
         button(mut v, if s.cam_ae_af_locked { "AE/AF Locked" } else { "Lock AE/AF" }, .CamLock(!s.cam_ae_af_locked), s.cam_ae_af_locked, ready)
         button(mut v, "Mirror", .CamMirror(!s.cam_mirror_front), s.cam_mirror_front, ready && s.front)
     }
+
+    ui.kit.divider_h(mut v, "cam_div4", .Dark)
+
+    v.row("rot_head", row) { mut v =>
+        v.text("rot_lbl", "Rotate", label)
+        v.space()
+        let mode_lbl = if s.auto_rotate { "Auto · ${s.rotation}°" } else { "${s.rotation}°" }
+        v.text("rot_val", mode_lbl, val_style)
+    }
+    v.row("rot_presets", row) { mut v =>
+        for i in 0..4u64 {
+            let angle = i * 90
+            let can_rot = ready && (s.mode == .Preview || same_rot_parity(angle, s.rotation))
+            button(mut v, "${angle}°", .CamRotate(angle), s.rotation == angle, can_rot)
+        }
+    }
+    v.row("rot_actions", row) { mut v =>
+        button(mut v, "Flip 180°", .CamRotate((s.rotation + 180) % 360), false, ready)
+        button(mut v, if s.auto_rotate { "Auto On" } else { "Auto" }, .CamAutoRotate(!s.auto_rotate), s.auto_rotate, ready)
+    }
+    v.text_box(
+        "rot_tip",
+        if s.mode == .Record { "180° flip is instant while recording." }
+        else { "180° flips live; 90° restarts preview." },
+        .Fill, .Hug, muted,
+    )
 }
 
 fn looks_controls_body(s: State, mut v: ui.View<Msg>, width: f32) {
@@ -379,6 +405,7 @@ fn monitor_panel(s: State, mut v: ui.View<Msg>, width: f32) {
                     let angle = i * 90
                     button(mut v, "${angle}°", .Rotate(angle), s.rotation == angle, edit)
                 }
+                button(mut v, "Auto", .CamAutoRotate(!s.auto_rotate), s.auto_rotate, edit)
             }
             v.row("resolution", row) { mut v =>
                 v.text_box("quality", "Resolution", left, .Hug, label)
@@ -747,7 +774,13 @@ fn draw(s: State, mut v: ui.View<Msg>) {
                 v.key(.Escape, key, if s.mode == .Idle { Msg.Quit } else { Msg.Start(s.mode) })
                 v.key(.Char { ch: 113u32 }, key, .Quit)
                 v.key(.Char { ch: 102u32 }, key, .Lens(!s.front))
-                v.key(.Char { ch: 114u32 }, key, .Rotate((s.rotation + 90) % 360))
+                v.key(.Char { ch: 114u32 }, key,
+                    if live_controls_ready(s) {
+                        if s.mode == .Record { Msg.CamRotate((s.rotation + 180) % 360) }
+                        else { Msg.CamRotate((s.rotation + 90) % 360) }
+                    } else {
+                        Msg.Rotate((s.rotation + 90) % 360)
+                    })
                 v.key(.Char { ch: 112u32 }, key, .Start(.Preview))
                 v.key(.Char { ch: 116u32 }, key, .Start(.Test))
                 v.key(.Char { ch: 109u32 }, key, .MonitorMic(next_monitor(s.monitor)))

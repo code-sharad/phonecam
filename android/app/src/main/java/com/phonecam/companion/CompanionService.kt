@@ -22,6 +22,7 @@ import android.os.Looper
 import android.os.PowerManager
 import android.os.SystemClock
 import android.util.Log
+import android.view.OrientationEventListener
 import android.view.Surface
 import androidx.core.app.NotificationCompat
 import androidx.core.content.ContextCompat
@@ -645,6 +646,81 @@ class CompanionService : Service() {
     private var mirrorFront: Boolean = true
 
     @Volatile
+    private var currentRotation: Int = 0
+
+    @Volatile
+    private var streamBaseRotation: Int = 0
+
+    @Volatile
+    private var autoRotate: Boolean = false
+
+    @Volatile
+    private var pendingAutoRotation: Int = -1
+
+    private var orientationListener: OrientationEventListener? = null
+    private var orientationListening: Boolean = false
+
+    private val orientationApplyRunnable = Runnable {
+        val next = pendingAutoRotation
+        pendingAutoRotation = -1
+        if (next < 0 || !running.get() || !autoRotate) return@Runnable
+        val session = activeSession.get() ?: return@Runnable
+        if (!session.isStreaming || session.streamMode == "test") return@Runnable
+        if (next == currentRotation) return@Runnable
+        if (Protocol.isSameRotationParity(next, streamBaseRotation)) {
+            setRotation(next, fromRemote = false)
+        } else if (session.streamMode == "preview") {
+            // Cross-parity change during preview: ask desktop to restart cleanly at new aspect ratio.
+            session.asyncWriter.enqueueJson(
+                buildCameraStateJson(source = "phone", requestedRotation = next),
+            )
+        }
+    }
+
+    private fun updateOrientationListener() {
+        val session = activeSession.get()
+        val shouldListen = running.get() && autoRotate && session != null &&
+            session.isStreaming && session.streamMode != "test"
+        mainHandler.post {
+            if (shouldListen && !orientationListening) {
+                try {
+                    val listener = orientationListener ?: object : OrientationEventListener(applicationContext) {
+                        override fun onOrientationChanged(orientation: Int) {
+                            if (!autoRotate || !running.get()) return
+                            val cur = currentRotation
+                            val mapped = Protocol.mapDeviceOrientationToRotation(orientation, cur)
+                            if (mapped == cur) {
+                                mainHandler.removeCallbacks(orientationApplyRunnable)
+                                pendingAutoRotation = -1
+                                return
+                            }
+                            if (mapped != pendingAutoRotation) {
+                                pendingAutoRotation = mapped
+                                mainHandler.removeCallbacks(orientationApplyRunnable)
+                                mainHandler.postDelayed(orientationApplyRunnable, 300L)
+                            }
+                        }
+                    }.also { orientationListener = it }
+                    if (listener.canDetectOrientation()) {
+                        listener.enable()
+                        orientationListening = true
+                    }
+                } catch (_: Exception) {
+                    orientationListening = false
+                }
+            } else if (!shouldListen && orientationListening) {
+                mainHandler.removeCallbacks(orientationApplyRunnable)
+                pendingAutoRotation = -1
+                try {
+                    orientationListener?.disable()
+                } catch (_: Exception) {
+                }
+                orientationListening = false
+            }
+        }
+    }
+
+    @Volatile
     private var lookParams: StudioLook.Params = StudioLook.Params()
 
     @Volatile
@@ -675,7 +751,11 @@ class CompanionService : Service() {
         }
     }
 
-    private fun buildCameraStateJson(source: String, includeType: Boolean = true): JSONObject =
+    private fun buildCameraStateJson(
+        source: String,
+        includeType: Boolean = true,
+        requestedRotation: Int? = null,
+    ): JSONObject =
         Protocol.buildCameraStateJson(
             source = source,
             zoomRatio = zoomRatio,
@@ -691,6 +771,9 @@ class CompanionService : Service() {
             aeAfLocked = aeAfLocked,
             mirrorFront = mirrorFront,
             look = lookParams,
+            rotation = currentRotation,
+            autoRotate = autoRotate,
+            requestedRotation = requestedRotation,
             includeType = includeType,
         )
 
@@ -867,6 +950,38 @@ class CompanionService : Service() {
     fun setMirrorFront(enabled: Boolean, fromRemote: Boolean = false) {
         mirrorFront = enabled
         activeSession.get()?.activeMediaStreamer?.setMirrorFront(enabled)
+        if (!fromRemote) scheduleCameraStatePush()
+        publishState()
+    }
+
+    /**
+     * Rotates the live GPU output immediately when [degrees] shares orientation parity
+     * with the active stream (0<->180 or 90<->270). Returns false if a restart is required.
+     */
+    fun setRotation(degrees: Int, fromRemote: Boolean = false): Boolean {
+        val valid = Protocol.sanitizeRotation(degrees) ?: return false
+        val session = activeSession.get()
+        val applied = if (session != null && session.isStreaming) {
+            val active = session.streamer
+            val activeRtc = session.webrtcStreamer
+            val ok = active?.setRotation(valid) ?: activeRtc?.setRotation(valid) ?: false
+            if (ok) {
+                currentRotation = valid
+            }
+            ok
+        } else {
+            currentRotation = valid
+            streamBaseRotation = valid
+            true
+        }
+        if (applied && !fromRemote) scheduleCameraStatePush()
+        if (applied) publishState()
+        return applied
+    }
+
+    fun setAutoRotate(enabled: Boolean, fromRemote: Boolean = false) {
+        autoRotate = enabled
+        updateOrientationListener()
         if (!fromRemote) scheduleCameraStatePush()
         publishState()
     }
@@ -1261,6 +1376,11 @@ class CompanionService : Service() {
                 session.asyncWriter.configureStream(config.mode, config.codec)
                 session.streamMode = config.mode
                 session.streamLens = config.lens
+                currentRotation = config.rotation
+                streamBaseRotation = config.rotation
+                if (msg.has("auto_rotate") && !msg.isNull("auto_rotate")) {
+                    autoRotate = msg.optBoolean("auto_rotate", autoRotate)
+                }
                 session.bitrateMbps = config.bitrateMbps
                 session.targetBitrateBps = config.bitrateMbps.coerceIn(1, 32) * 1_000_000
                 session.currentBitrateBps = session.targetBitrateBps
@@ -1375,6 +1495,7 @@ class CompanionService : Service() {
                 }
                 // Release media gate strictly AFTER `started` and `camera_state` are queued.
                 streamer.beginStreaming()
+                updateOrientationListener()
                 scheduleTelemetryTicker()
                 publishState()
             }
@@ -1416,6 +1537,11 @@ class CompanionService : Service() {
                 session.sessionId = sid
                 session.streamMode = config.mode
                 session.streamLens = config.lens
+                currentRotation = config.rotation
+                streamBaseRotation = config.rotation
+                if (msg.has("auto_rotate") && !msg.isNull("auto_rotate")) {
+                    autoRotate = msg.optBoolean("auto_rotate", autoRotate)
+                }
                 session.bitrateMbps = config.bitrateMbps
                 session.targetBitrateBps = config.bitrateMbps.coerceIn(1, 32) * 1_000_000
                 session.currentBitrateBps = session.targetBitrateBps
@@ -1502,6 +1628,7 @@ class CompanionService : Service() {
                         .put("audio_channels", answer.audioChannels),
                 )
                 session.asyncWriter.enqueueJson(buildCameraStateJson(source = "caps"))
+                updateOrientationListener()
                 scheduleTelemetryTicker()
                 publishState()
             }
@@ -1593,6 +1720,38 @@ class CompanionService : Service() {
                 setMirrorFront(msg.optBoolean("enabled", mirrorFront), fromRemote = true)
                 sendControlAck(session, "set_mirror")
             }
+            "set_rotation" -> {
+                val raw = if (msg.has("rotation") && !msg.isNull("rotation")) {
+                    val v = msg.opt("rotation")
+                    if (v is Number && v !is Double && v !is Float) v.toInt() else null
+                } else {
+                    null
+                }
+                val valid = Protocol.sanitizeRotation(raw)
+                if (valid == null) {
+                    session.asyncWriter.enqueueJson(Protocol.errorJson("invalid_request", "Invalid rotation angle."))
+                    return
+                }
+                autoRotate = false
+                updateOrientationListener()
+                val applied = setRotation(valid, fromRemote = true)
+                session.asyncWriter.enqueueJson(
+                    JSONObject()
+                        .put("type", "control_ok")
+                        .put("cmd", "set_rotation")
+                        .put("restart_required", !applied)
+                        .put("state", buildCameraStateJson(source = "ack", includeType = false)),
+                )
+            }
+            "set_auto_rotate" -> {
+                val raw = if (msg.has("enabled") && !msg.isNull("enabled")) msg.opt("enabled") else null
+                if (raw !is Boolean) {
+                    session.asyncWriter.enqueueJson(Protocol.errorJson("invalid_request", "Invalid auto_rotate flag."))
+                    return
+                }
+                setAutoRotate(raw, fromRemote = true)
+                sendControlAck(session, "set_auto_rotate")
+            }
             "request_keyframe" -> {
                 requestKeyframe()
                 sendControlAck(session, "request_keyframe")
@@ -1652,7 +1811,10 @@ class CompanionService : Service() {
 
     private fun resetCameraCapabilities() {
         mainHandler.removeCallbacks(cameraStatePushRunnable)
+        mainHandler.removeCallbacks(orientationApplyRunnable)
+        pendingAutoRotation = -1
         cameraStatePushPending.set(false)
+        updateOrientationListener()
         minZoom = 1f
         maxZoom = 1f
         zoomRatio = 1f

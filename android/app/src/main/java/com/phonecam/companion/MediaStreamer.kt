@@ -402,6 +402,9 @@ class MediaStreamer(
 
     // Transform, mirror & Studio Look state
     @Volatile
+    private var currentRotation: Int = config.rotation
+
+    @Volatile
     private var mirrorFront: Boolean = initialMirrorFront
 
     @Volatile
@@ -703,6 +706,18 @@ class MediaStreamer(
     fun setMirrorFront(enabled: Boolean) {
         mirrorFront = enabled
         transformDirty = true
+    }
+
+    /**
+     * Applies a 180-degree live GPU rotation when [degrees] shares the active output's
+     * orientation parity (0<->180 or 90<->270). Returns false if a stream restart is needed.
+     */
+    fun setRotation(degrees: Int): Boolean {
+        val valid = Protocol.sanitizeRotation(degrees) ?: return false
+        if (!Protocol.isSameRotationParity(valid, config.rotation)) return false
+        currentRotation = valid
+        transformDirty = true
+        return true
     }
 
     fun setLookParams(params: StudioLook.Params) {
@@ -1008,7 +1023,7 @@ class MediaStreamer(
             camH = camSize.height,
             stMatrix = MediaTransform.identity(),
             sensorOrientation = sensorOrientation,
-            requestedRotation = config.rotation,
+            requestedRotation = currentRotation,
             isFront = config.lens == "front",
             mirrorFront = mirrorFront,
             outW = outW,
@@ -1486,12 +1501,13 @@ class MediaStreamer(
         if (!stChanged && !transformDirty) {
             return
         }
+        val reqRot = currentRotation
         val result = MediaTransform.compute(
             camW = cameraWidth,
             camH = cameraHeight,
             stMatrix = stMatrix,
             sensorOrientation = sensorOrientation,
-            requestedRotation = config.rotation,
+            requestedRotation = reqRot,
             isFront = config.lens == "front",
             mirrorFront = mirrorFront,
             outW = outW,
@@ -1573,7 +1589,7 @@ class MediaStreamer(
                 loggedVideoInit = true
                 Log.i(
                     TAG,
-                    "Video init: lens=${config.lens} sensorOrient=$sensorOrientation cam=${cameraWidth}x${cameraHeight} out=${outW}x${outH} reqRot=${config.rotation} st=${stMatrix.joinToString(",")}",
+                    "Video init: lens=${config.lens} sensorOrient=$sensorOrientation cam=${cameraWidth}x${cameraHeight} out=${outW}x${outH} reqRot=$currentRotation st=${stMatrix.joinToString(",")}",
                 )
             }
 

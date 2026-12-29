@@ -1692,6 +1692,58 @@ class CameraControlsTests(unittest.TestCase):
             # Saved atomic snapshot exists in session_dir.
             self.assertTrue((Path(tmp) / "camera_state").is_file())
 
+    def test_rotation_and_auto_rotate_controls_and_state(self):
+        sock = FakePartialSocket(b"")
+        for deg in (0, 90, 180, 270):
+            cp.send_control_cmd(sock, "set_rotation", rotation=deg)
+        cp.send_control_cmd(sock, "set_auto_rotate", enabled=True)
+        cp.send_control_cmd(sock, "set_auto_rotate", enabled=False)
+
+        reader = FakePartialSocket(bytes(sock.sent))
+        received = [cp.parse_ctrl(cp.recv_frame(reader)[2]) for _ in range(6)]
+        self.assertEqual(
+            received,
+            [
+                {"type": "set_rotation", "rotation": 0},
+                {"type": "set_rotation", "rotation": 90},
+                {"type": "set_rotation", "rotation": 180},
+                {"type": "set_rotation", "rotation": 270},
+                {"type": "set_auto_rotate", "enabled": True},
+                {"type": "set_auto_rotate", "enabled": False},
+            ],
+        )
+
+        for cmd_type, kwargs in (
+            ("set_rotation", {}),
+            ("set_rotation", {"rotation": 45}),
+            ("set_rotation", {"rotation": -90}),
+            ("set_rotation", {"rotation": 360}),
+            ("set_rotation", {"rotation": True}),
+            ("set_rotation", {"rotation": 90.0}),
+            ("set_auto_rotate", {}),
+            ("set_auto_rotate", {"enabled": 1}),
+            ("set_auto_rotate", {"enabled": "true"}),
+        ):
+            with self.assertRaises(cp.CompanionError, msg=f"{cmd_type} {kwargs}"):
+                cp.send_control_cmd(sock, cmd_type, **kwargs)
+
+        parsed = cp._parse_camera_state({
+            "source": "phone",
+            "rotation": 180,
+            "requested_rotation": 90,
+            "auto_rotate": True,
+        })
+        self.assertEqual(parsed, {
+            "source": "phone",
+            "rotation": 180,
+            "requested_rotation": 90,
+            "auto_rotate": True,
+        })
+        self.assertEqual(
+            cp._parse_camera_state({"rotation": 45, "requested_rotation": True, "auto_rotate": "yes"}),
+            {},
+        )
+
     def test_end_to_end_live_controls_over_mtls_stdin(self):
         with tempfile.TemporaryDirectory() as tmp:
             tls_dir = Path(tmp) / "tls"

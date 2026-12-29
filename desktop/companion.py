@@ -927,6 +927,8 @@ _CONTROL_CMDS = frozenset((
     "set_exposure",
     "set_focus",
     "set_mirror",
+    "set_rotation",
+    "set_auto_rotate",
     "set_lock",
     "set_look",
     "request_keyframe",
@@ -985,6 +987,17 @@ def send_control_cmd(sock, cmd_type, **fields):
         if set(fields) != {"enabled"} or not isinstance(fields["enabled"], bool):
             raise CompanionError("set_mirror requires boolean enabled.")
         payload = {"type": "set_mirror", "enabled": fields["enabled"]}
+    elif cmd_type == "set_rotation":
+        if set(fields) != {"rotation"}:
+            raise CompanionError("set_rotation requires integer rotation.")
+        rot = fields["rotation"]
+        if type(rot) is not int or rot not in (0, 90, 180, 270):
+            raise CompanionError("Invalid rotation angle.")
+        payload = {"type": "set_rotation", "rotation": rot}
+    elif cmd_type == "set_auto_rotate":
+        if set(fields) != {"enabled"} or not isinstance(fields["enabled"], bool):
+            raise CompanionError("set_auto_rotate requires boolean enabled.")
+        payload = {"type": "set_auto_rotate", "enabled": fields["enabled"]}
     elif cmd_type == "set_lock":
         if set(fields) != {"locked"} or not isinstance(fields["locked"], bool):
             raise CompanionError("set_lock requires boolean locked.")
@@ -1052,9 +1065,13 @@ def _parse_camera_state(raw):
     if _finite_number(step) and 0.01 <= step <= 2.0:
         out["exposure_step"] = round(float(step), 4)
 
-    for key in ("torch_supported", "torch", "focus_supported", "ae_af_locked", "mirror_front"):
+    for key in ("torch_supported", "torch", "focus_supported", "ae_af_locked", "mirror_front", "auto_rotate"):
         val = raw.get(key)
         if isinstance(val, bool):
+            out[key] = val
+    for key in ("rotation", "requested_rotation"):
+        val = raw.get(key)
+        if type(val) is int and val in (0, 90, 180, 270):
             out[key] = val
     if out.get("torch_supported") is False and "torch" in out:
         out["torch"] = False
@@ -2169,6 +2186,7 @@ def _run_webrtc_session(
     wav_path=None,
     v4l2_device="",
     phone_supports_controls=True,
+    auto_rotate=False,
 ):
     """Attempt WebRTC media streaming signaled over pinned mTLS TCP.
 
@@ -2276,6 +2294,7 @@ def _run_webrtc_session(
             "bitrate_mbps": int(bitrate),
             "fps": fps,
             "audio": send_audio,
+            "auto_rotate": bool(auto_rotate),
         })
 
         # 3. Wait for webrtc_answer (raise immediately on permission/busy/camera errors).
@@ -2725,6 +2744,7 @@ def run_session(
     preconnected=None,
     persist_ip=True,
     v4l2_device="",
+    auto_rotate=False,
 ):
     """Run a preview, record, or phone mic test session over mTLS."""
     _validate_session_options(mode, lens, rotation, mic, quality, bitrate, view, monitor)
@@ -2883,6 +2903,7 @@ def run_session(
                 wav_path=wav_path,
                 v4l2_device=v4l2_device,
                 phone_supports_controls=phone_supports_controls,
+                auto_rotate=auto_rotate,
             )
             if rtc_ran:
                 stopped_cleanly = rtc_res["stopped"]
@@ -2972,6 +2993,7 @@ def run_session(
             "fps": fps,
             "audio": send_audio,
             "codec": "hevc" if phone_supports_hevc else "h264",
+            "auto_rotate": bool(auto_rotate),
         })
 
         # Wait for `started`
@@ -3854,6 +3876,7 @@ def _cli_session(args):
     device_id = _pop_option(args, "--device-id")
     output_dir = _pop_option(args, "--output-dir")
     v4l2_device = _pop_option(args, "--v4l2-dev") or ""
+    auto_rotate = _pop_option(args, "--auto-rotate", takes_value=False)
     if len(args) == 8:
         mode, lens, rotation, mic, quality, bitrate, view, monitor = args
         endpoint = ""
@@ -3877,6 +3900,7 @@ def _cli_session(args):
             watch_stdin=True,
             output_dir=output_dir,
             v4l2_device=v4l2_device,
+            auto_rotate=auto_rotate,
         )
 
 

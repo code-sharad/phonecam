@@ -214,10 +214,12 @@ Phone includes `"webrtc": true` (and `"studio_looks": true`, `"studio_controls":
    - Laptop sends initial STUN/ICE UDP checks toward the phone's IPv4 candidate so stateful firewalls (`ufw`) require zero inbound rules.
 
 4. **Control Plane & Teardown**
-   - `stop`, `heartbeat` (12 s stall watchdog), `stats`, `set_zoom`, `set_torch`, `set_exposure`, `set_focus`, `set_lock`, `set_mirror`, `set_look`, and `request_keyframe` continue operating identically over mTLS TCP.
+   - `stop`, `heartbeat` (12 s stall watchdog), `stats`, `set_zoom`, `set_torch`, `set_exposure`, `set_focus`, `set_lock`, `set_mirror`, `set_rotation`, `set_auto_rotate`, `set_look`, and `request_keyframe` continue operating identically over mTLS TCP.
    - `set_focus` accepts either `{"type": "set_focus", "x": 0.5, "y": 0.5}` (normalized `0..1` display coordinates) or `{"type": "set_focus", "reset": true}` to return to continuous video AF.
+   - `set_rotation` accepts `{"type": "set_rotation", "rotation": 0|90|180|270}`. Same-parity rotations (`0↔180`, `90↔270`) update immediately on the GPU with zero stream restart (even while recording). Cross-parity rotations (`0/180↔90/270`) reply with `"restart_required": true`.
+   - `set_auto_rotate` accepts `{"type": "set_auto_rotate", "enabled": true|false}`. When enabled during streaming, the phone monitors its orientation sensor (with hysteresis and debounce), flips same-parity angles live on the GPU, and emits `camera_state` with `"requested_rotation"` on cross-parity changes during preview only (never restarting an active recording).
    - `set_look` accepts any subset of `preset` (`natural`, `clean`, `soft_skin`, `warm`, `cinema`, `bw`, `balanced`), `intensity` (`0..1`), `brightness` (`-0.25..0.25`), `warmth` (`-0.30..0.30`), and `vignette` (`0..0.60`).
-   - Phone replies with `{"type": "control_ok", "cmd": "<cmd>", "state": {...}}` and pushes `{"type": "camera_state", "source": "caps|phone", ...}` when capabilities are known right after `started`/`webrtc_answer` and when controls change locally on the phone.
+   - Phone replies with `{"type": "control_ok", "cmd": "<cmd>", "state": {...}}` and pushes `{"type": "camera_state", "source": "caps|phone", ...}` (including `rotation`, `auto_rotate`, and optional `requested_rotation`) when capabilities are known right after `started`/`webrtc_answer` and when controls change locally on the phone.
    - Either `stop`, TCP close, heartbeat timeout, or ICE failure immediately closes the WebRTC `PeerConnection` and releases camera & microphone.
    - If WebRTC negotiation or ICE fails within 5 seconds (e.g., AP blocks UDP), the laptop falls back transparently to the TCP streaming path (`start` command).
 

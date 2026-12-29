@@ -528,6 +528,7 @@ if __name__ == "__main__":
         args = sys.argv[1:]
         vcam_req = ""
         device_id = None
+        auto_rotate = False
         cleaned_args = []
         i = 0
         while i < len(args):
@@ -543,6 +544,8 @@ if __name__ == "__main__":
                 i += 1
             elif arg.startswith("--device-id="):
                 device_id = arg[len("--device-id="):]
+            elif arg == "--auto-rotate":
+                auto_rotate = True
             else:
                 cleaned_args.append(arg)
             i += 1
@@ -591,6 +594,7 @@ if __name__ == "__main__":
                         preconnected=preconnected,
                         persist_ip=False,
                         v4l2_device=v4l2_device,
+                        auto_rotate=auto_rotate,
                     )
                     if mode == "preview" and not res.get("stopped", True):
                         reason = res.get("stop_reason") or "stream_error"
@@ -614,6 +618,7 @@ if __name__ == "__main__":
                         device_id=device_id,
                         on_report=report, watch_stdin=True,
                         v4l2_device=v4l2_device,
+                        auto_rotate=auto_rotate,
                     )
                     if mode == "preview" and not res.get("stopped", True):
                         reason = res.get("stop_reason") or "stream_error"

@@ -12,6 +12,7 @@ namespace phonecam
     SuggestPair(str), SuggestConnect(str), ConnTick
     CompAddr(str), CompCode(str), CompProbeMsg, CompPairCodeMsg, CompUnpairMsg
     CamTab(u64), CamZoom(f32), CamEv(f32), CamTorch(bool), CamLock(bool), CamMirror(bool)
+    CamRotate(u64), CamAutoRotate(bool)
     CamFocus(f32, f32), CamFocusReset, CamReset
     CamLookPreset(str), CamLookIntensity(f32), CamLookWarmth(f32), CamLookBrightness(f32), CamLookVignette(f32), CamLookReset
 }
@@ -19,6 +20,10 @@ struct State {
     link: Link
     front: bool = false
     rotation: u64 = 0
+    rear_rotation: u64 = 0
+    front_rotation: u64 = 0
+    auto_rotate: bool = false
+    pending_rotate_restart: i64 = -1
     phone: bool = true
     embedded: bool = true
     vcam: bool = false
@@ -94,14 +99,47 @@ fn preferences(s: State) -> str {
     let endpoint = if s.last_wifi.is_empty() { "-" } else { s.last_wifi.clone() }
     let comp_ep = if s.last_companion.is_empty() { "-" } else { s.last_companion.clone() }
     let vcam = if s.vcam { "vcam" } else { "novcam" }
-    "$camera ${s.rotation} $mic ${s.quality} ${s.bitrate} $view_mode $meter $transport $endpoint $comp_ep $vcam"
+    let auto_r = if s.auto_rotate { "auto" } else { "manual" }
+    let rear_r = if !s.front && s.rear_rotation == 0u64 { valid_rot(s.rotation) } else { valid_rot(s.rear_rotation) }
+    let front_r = if s.front && s.front_rotation == 0u64 { valid_rot(s.rotation) } else { valid_rot(s.front_rotation) }
+    if rear_r == 0u64 && front_r == 0u64 && !s.auto_rotate {
+        "$camera ${s.rotation} $mic ${s.quality} ${s.bitrate} $view_mode $meter $transport $endpoint $comp_ep $vcam"
+    } else {
+        "$camera ${s.rotation} $mic ${s.quality} ${s.bitrate} $view_mode $meter $transport $endpoint $comp_ep $vcam $rear_r $front_r $auto_r"
+    }
+}
+
+fn valid_rot(deg: u64) -> u64 {
+    match deg { 90 => 90u64, 180 => 180u64, 270 => 270u64, _ => 0u64 }
+}
+
+fn parse_rot(s: str) -> u64 {
+    match s { "90" => 90u64, "180" => 180u64, "270" => 270u64, _ => 0u64 }
+}
+
+fn same_rot_parity(a: u64, b: u64) -> bool {
+    (a % 180u64) == (b % 180u64)
+}
+
+fn set_rotation(mut s: State, deg: u64) {
+    let r = valid_rot(deg)
+    s.rotation = r
+    if s.front { s.front_rotation = r } else { s.rear_rotation = r }
+}
+
+fn switch_lens(mut s: State, front: bool) {
+    if s.front { s.front_rotation = valid_rot(s.rotation) }
+    else { s.rear_rotation = valid_rot(s.rotation) }
+    s.front = front
+    s.rotation = if front { valid_rot(s.front_rotation) } else { valid_rot(s.rear_rotation) }
 }
 
 fn restore(mut s: State, text: str) {
     let fields = text.trim().split(" ")
     if fields.len() < 7 { return }
     s.front = fields[0] == "front"
-    s.rotation = match fields[1] { "90" => 90, "180" => 180, "270" => 270, _ => 0 }
+    s.rotation = parse_rot(fields[1])
+    if s.front { s.front_rotation = s.rotation } else { s.rear_rotation = s.rotation }
     s.phone = fields[2] != "laptop"
     s.quality = if fields[3] == "720" { 720u64 } else { 1080u64 }
     s.bitrate = match fields[4] { "4" => 4, "12" => 12, "16" => 16, "24" => 24, _ => 8 }
@@ -121,6 +159,14 @@ fn restore(mut s: State, text: str) {
     }
     if fields.len() >= 11 {
         s.vcam = fields[10] == "vcam"
+    }
+    if fields.len() >= 13 {
+        s.rear_rotation = parse_rot(fields[11])
+        s.front_rotation = parse_rot(fields[12])
+        s.rotation = if s.front { s.front_rotation } else { s.rear_rotation }
+    }
+    if fields.len() >= 14 {
+        s.auto_rotate = fields[13] == "auto"
     }
 }
 
@@ -228,6 +274,16 @@ fn build_ctrl_mirror(enabled: bool) -> str {
     else { "{\"type\":\"set_mirror\",\"enabled\":false}" }
 }
 
+fn build_ctrl_rotation(deg: u64) -> str {
+    let r = valid_rot(deg)
+    "{\"type\":\"set_rotation\",\"rotation\":$r}"
+}
+
+fn build_ctrl_auto_rotate(enabled: bool) -> str {
+    if enabled { "{\"type\":\"set_auto_rotate\",\"enabled\":true}" }
+    else { "{\"type\":\"set_auto_rotate\",\"enabled\":false}" }
+}
+
 fn build_ctrl_focus(x: f32, y: f32) -> str {
     let cx = clamp_f32(x, 0.0, 1.0)
     let cy = clamp_f32(y, 0.0, 1.0)
@@ -263,6 +319,7 @@ fn reset_cam_state(mut s: State) {
     s.cam_focus_x = -1.0
     s.cam_focus_y = -1.0
     s.cam_ae_af_locked = false
+    s.pending_rotate_restart = -1
 }
 
 fn apply_cam_state(mut s: State, json_text: str) {
@@ -297,6 +354,20 @@ fn apply_cam_state(mut s: State, json_text: str) {
         if c.opt_bool("focus_supported")? is .Some(v) { s.cam_focus_supported = v }
         if c.opt_bool("ae_af_locked")? is .Some(v) { s.cam_ae_af_locked = v }
         if c.opt_bool("mirror_front")? is .Some(v) { s.cam_mirror_front = v }
+        if c.opt_bool("auto_rotate")? is .Some(v) { s.auto_rotate = v }
+        if c.opt_i64("rotation")? is .Some(v) {
+            if v == 0i64 || v == 90i64 || v == 180i64 || v == 270i64 {
+                let r = v.to_u64()
+                if same_rot_parity(r, s.rotation) {
+                    set_rotation(mut s, r)
+                }
+            }
+        }
+        if c.opt_i64("requested_rotation")? is .Some(v) {
+            if (v == 0i64 || v == 90i64 || v == 180i64 || v == 270i64) && s.auto_rotate && s.mode == .Preview {
+                s.pending_rotate_restart = v
+            }
+        }
         if c.opt_field("look")? is .Some(lc) {
             if lc.opt_str("preset")? is .Some(p) {
                 if valid_look_preset(p) { s.cam_look_preset = p.clone() }
@@ -673,6 +744,7 @@ fn start(mut s: State, mode: Mode, mut cmds: ui.Cmds<Msg>, mut child: Option<std
     std.sys.arg(mut cmd, match s.transport { .Usb => "usb", .Wifi => "wifi", .Companion => "companion" })
     std.sys.arg(mut cmd, endpoint)
     if s.vcam && mode != .Test { std.sys.arg(mut cmd, "--vcam") }
+    if s.auto_rotate && mode != .Test { std.sys.arg(mut cmd, "--auto-rotate") }
     try {
         let c = std.sys.spawn_io(cmd, std.sys.SpawnOptions {
             stdin: .Pipe, stdout: .Capture, stderr: .Inherit, own_group: true, reset_sigpipe: true
@@ -761,6 +833,20 @@ fn tick(mut s: State, mut cmds: ui.Cmds<Msg>, mut child: Option<std.sys.IoChild>
                 if kind != .TimedOut && kind != .WouldBlock { s.notice = "Waiting for capture status…" }
             }
             std.Malformed { .. } => s.notice = "Unreadable capture status."
+        }
+        if s.pending_rotate_restart >= 0i64 && s.mode == .Preview && !s.stopping && s.auto_rotate {
+            let still_running = try { c.try_wait()? } catch { std.sys.IoError { .. } => .Some(.Unknown) }
+            if still_running.is_none() {
+                let next_rot = s.pending_rotate_restart.to_u64()
+                s.pending_rotate_restart = -1i64
+                set_rotation(mut s, next_rot)
+                put(mut child, move c)
+                stop(mut s, .Preview, mut child)
+                let poll_ms = if s.embedded { 25 } else { 50 }
+                cmds.after(std.time.millis(poll_ms), .Tick)
+                return
+            }
+            s.pending_rotate_restart = -1i64
         }
         let done = try { c.try_wait()? } catch { std.sys.IoError { .. } => .Some(.Unknown) }
         if done.is_none() {
@@ -1124,6 +1210,32 @@ fn update(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>, mut child: Option
                 send_ctrl(mut child, build_ctrl_mirror(enabled))
             }
         }
+        .CamRotate(deg) => {
+            let target = valid_rot(deg)
+            let prev = valid_rot(s.rotation)
+            if target == prev && !s.auto_rotate { return }
+            if live_controls_ready(s) {
+                if same_rot_parity(target, prev) {
+                    s.auto_rotate = false
+                    set_rotation(mut s, target)
+                    send_ctrl(mut child, build_ctrl_rotation(target))
+                } else if s.mode == .Preview {
+                    s.auto_rotate = false
+                    set_rotation(mut s, target)
+                    stop(mut s, .Preview, mut child)
+                }
+            } else if editable(s) {
+                s.auto_rotate = false
+                set_rotation(mut s, target)
+                if s.mode == .Preview { stop(mut s, .Preview, mut child) }
+            }
+        }
+        .CamAutoRotate(enabled) => {
+            s.auto_rotate = enabled
+            if live_controls_ready(s) {
+                send_ctrl(mut child, build_ctrl_auto_rotate(enabled))
+            }
+        }
         .CamFocus(nx, ny) => {
             if live_controls_ready(s) && s.cam_focus_supported {
                 let cx = clamp_f32(nx, 0.0, 1.0)
@@ -1230,8 +1342,11 @@ fn update(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>, mut child: Option
             let monitor = s.monitor
             let skip_restart = false
             match msg {
-                .Lens(front) => s.front = front
-                .Rotate(deg) => s.rotation = deg
+                .Lens(front) => switch_lens(mut s, front)
+                .Rotate(deg) => {
+                    s.auto_rotate = false
+                    set_rotation(mut s, deg)
+                }
                 .Mic(phone) => s.phone = phone
                 .View(embedded) => s.embedded = embedded
                 .Webcam(on) => {
@@ -1429,4 +1544,52 @@ test "apply_cam_state parses nested look and clamps bounds safely" {
     // Reset clears transient camera state.
     reset_cam_state(mut s)
     assert !s.cam_controls && !live_controls_ready(s) && s.cam_tab == 0u64
+}
+
+test "per-lens rotation, parity, auto-rotate preferences, and control JSON" {
+    assert same_rot_parity(0u64, 180u64)
+    assert same_rot_parity(90u64, 270u64)
+    assert !same_rot_parity(0u64, 90u64)
+    assert !same_rot_parity(180u64, 270u64)
+    assert build_ctrl_rotation(180u64) == "{\"type\":\"set_rotation\",\"rotation\":180}"
+    assert build_ctrl_rotation(45u64) == "{\"type\":\"set_rotation\",\"rotation\":0}"
+    assert build_ctrl_auto_rotate(true) == "{\"type\":\"set_auto_rotate\",\"enabled\":true}"
+    assert build_ctrl_auto_rotate(false) == "{\"type\":\"set_auto_rotate\",\"enabled\":false}"
+
+    let s = State { link: .Ready }
+    set_rotation(mut s, 180u64)
+    assert s.rotation == 180u64 && s.rear_rotation == 180u64 && s.front_rotation == 0u64
+    switch_lens(mut s, true)
+    assert s.front && s.rotation == 0u64
+    set_rotation(mut s, 90u64)
+    assert s.front_rotation == 90u64 && s.rear_rotation == 180u64
+    switch_lens(mut s, false)
+    assert !s.front && s.rotation == 180u64
+
+    s.auto_rotate = true
+    let saved = preferences(s)
+    assert saved.ends_with(" 180 90 auto")
+    let loaded = State { link: .Missing }
+    restore(mut loaded, saved)
+    assert loaded.rear_rotation == 180u64 && loaded.front_rotation == 90u64
+    assert loaded.rotation == 180u64 && loaded.auto_rotate
+    switch_lens(mut loaded, true)
+    assert loaded.rotation == 90u64
+
+    // Live same-parity update from phone updates active rotation without restart.
+    loaded.mode = .Preview
+    loaded.cam_controls = true
+    apply_cam_state(mut loaded, "{\"source\":\"phone\",\"rotation\":270,\"auto_rotate\":true}")
+    assert loaded.rotation == 270u64 && loaded.front_rotation == 270u64
+    assert loaded.pending_rotate_restart == -1i64
+
+    // Cross-parity requested_rotation schedules a clean preview restart when auto_rotate is on.
+    apply_cam_state(mut loaded, "{\"source\":\"phone\",\"requested_rotation\":180,\"auto_rotate\":true}")
+    assert loaded.pending_rotate_restart == 180i64
+
+    // Never schedule restart during recording.
+    loaded.pending_rotate_restart = -1i64
+    loaded.mode = .Record
+    apply_cam_state(mut loaded, "{\"source\":\"phone\",\"requested_rotation\":0,\"auto_rotate\":true}")
+    assert loaded.pending_rotate_restart == -1i64
 }

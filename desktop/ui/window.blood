@@ -140,89 +140,290 @@ fn vcam_tip_text(vcam_dev: str, rotation: u64, mode: Mode) -> str {
     }
 }
 
+fn camera_controls_body(s: State, mut v: ui.View<Msg>, width: f32) {
+    let muted = muted_text(mut v)
+    let label = v.style(ui.Style { font: ui.Font.sized(14.0, ui.FACE_MEDIUM) })
+    let title = v.style(ui.Style { font: ui.Font.sized(15.0, ui.FACE_SEMIBOLD) })
+    let val_style = v.style(ui.Style { color: .Some(color(0xefd0c3u32)), font: ui.Font.sized(13.0, ui.FACE_MEDIUM) })
+    let row = ui.Box { gap: 8.0, align: .Center }
+    let slider_w = std.num.max(160.0f32, width - 36.0)
+    let ready = live_controls_ready(s)
+    let zoom_ok = ready && s.cam_max_zoom > s.cam_min_zoom
+    let ev_ok = ready && s.cam_ev_max > s.cam_ev_min
+    let torch_ok = ready && s.cam_torch_supported
+    let focus_ok = ready && s.cam_focus_supported
+    let has_spot = s.cam_focus_x >= 0.0 && s.cam_focus_y >= 0.0
+
+    v.row("cam_head", row) { mut v =>
+        v.text("cam_title", "Camera Controls", title)
+        v.space()
+        v.row("cam_reset_slot", ui.Box { w: .Fixed(72.0) }) { mut v =>
+            button(mut v, "Reset", .CamReset, false, ready)
+        }
+    }
+
+    v.row("zoom_head", row) { mut v =>
+        v.text("zoom_lbl", "Zoom", label)
+        v.space()
+        v.text("zoom_val", fmt_zoom_label(s.cam_zoom), val_style)
+    }
+    v.row("zoom_presets", row) { mut v =>
+        if s.cam_min_zoom <= 0.6 {
+            button(mut v, "0.5×", .CamZoom(0.5), std.f32.abs(s.cam_zoom - 0.5) < 0.08, zoom_ok)
+        }
+        button(mut v, "1×", .CamZoom(1.0), std.f32.abs(s.cam_zoom - 1.0) < 0.08, zoom_ok)
+        if s.cam_max_zoom >= 2.0 {
+            button(mut v, "2×", .CamZoom(2.0), std.f32.abs(s.cam_zoom - 2.0) < 0.12, zoom_ok)
+        }
+        if s.cam_max_zoom >= 5.0 {
+            button(mut v, "5×", .CamZoom(5.0), std.f32.abs(s.cam_zoom - 5.0) < 0.2, zoom_ok)
+        }
+    }
+    ui.kit.slider(
+        mut v, "zoom_slider", "Zoom", s.cam_zoom,
+        ui.kit.SliderSpec {
+            min: s.cam_min_zoom,
+            max: std.num.max(s.cam_min_zoom + 0.01, s.cam_max_zoom),
+            step: 0.05,
+            width: slider_w,
+            disabled: !zoom_ok,
+        },
+        .Dark,
+        |val| Msg.CamZoom(val),
+    )
+
+    ui.kit.divider_h(mut v, "cam_div1", .Dark)
+
+    v.row("ev_head", row) { mut v =>
+        v.text("ev_lbl", "Exposure", label)
+        v.space()
+        v.text("ev_val", fmt_ev_label(s.cam_ev, s.cam_ev_step), val_style)
+    }
+    ui.kit.slider(
+        mut v, "ev_slider", "Exposure", s.cam_ev.to_f32(),
+        ui.kit.SliderSpec {
+            min: s.cam_ev_min.to_f32(),
+            max: std.num.max(s.cam_ev_min.to_f32() + 1.0, s.cam_ev_max.to_f32()),
+            step: 1.0,
+            width: slider_w,
+            disabled: !ev_ok,
+        },
+        .Dark,
+        |val| Msg.CamEv(val),
+    )
+
+    ui.kit.divider_h(mut v, "cam_div2", .Dark)
+
+    v.row("focus_head", row) { mut v =>
+        v.text("focus_lbl", "Focus", label)
+        v.space()
+        let ftext = if !s.cam_focus_supported { "Fixed" }
+            else if has_spot { "Spot (${fmt_pct(s.cam_focus_x)}, ${fmt_pct(s.cam_focus_y)})" }
+            else { "Auto (CAF)" }
+        v.text("focus_val", ftext, muted)
+    }
+    v.row("focus_row", row) { mut v =>
+        v.text_box(
+            "focus_tip",
+            if focus_ok { "Click anywhere on the preview to focus." } else { "Focus control unavailable on this lens." },
+            .Fill, .Hug, muted,
+        )
+        if has_spot {
+            v.row("focus_auto_slot", ui.Box { w: .Fixed(68.0) }) { mut v =>
+                button(mut v, "Auto", .CamFocusReset, false, focus_ok)
+            }
+        }
+    }
+
+    ui.kit.divider_h(mut v, "cam_div3", .Dark)
+
+    v.row("cam_toggles", row) { mut v =>
+        button(mut v, if s.cam_torch { "Torch On" } else { "Torch" }, .CamTorch(!s.cam_torch), s.cam_torch, torch_ok)
+        button(mut v, if s.cam_ae_af_locked { "AE/AF Locked" } else { "Lock AE/AF" }, .CamLock(!s.cam_ae_af_locked), s.cam_ae_af_locked, ready)
+        button(mut v, "Mirror", .CamMirror(!s.cam_mirror_front), s.cam_mirror_front, ready && s.front)
+    }
+}
+
+fn looks_controls_body(s: State, mut v: ui.View<Msg>, width: f32) {
+    let muted = muted_text(mut v)
+    let label = v.style(ui.Style { font: ui.Font.sized(13.0, ui.FACE_MEDIUM) })
+    let title = v.style(ui.Style { font: ui.Font.sized(15.0, ui.FACE_SEMIBOLD) })
+    let val_style = v.style(ui.Style { color: .Some(color(0xefd0c3u32)), font: ui.Font.sized(13.0, ui.FACE_MEDIUM) })
+    let row = ui.Box { gap: 6.0, align: .Center }
+    let slider_w = std.num.max(160.0f32, width - 36.0)
+    let ready = live_controls_ready(s)
+
+    v.row("look_head", row) { mut v =>
+        v.text("look_title", "Studio Looks", title)
+        v.space()
+        v.row("look_reset_slot", ui.Box { w: .Fixed(72.0) }) { mut v =>
+            button(mut v, "Reset", .CamLookReset, false, ready)
+        }
+    }
+
+    v.row("look_row1", row) { mut v =>
+        button(mut v, "Natural", .CamLookPreset("natural".clone()), s.cam_look_preset == "natural", ready)
+        button(mut v, "Clean", .CamLookPreset("clean".clone()), s.cam_look_preset == "clean", ready)
+        button(mut v, "Soft Skin", .CamLookPreset("soft_skin".clone()), s.cam_look_preset == "soft_skin", ready)
+        button(mut v, "Warm", .CamLookPreset("warm".clone()), s.cam_look_preset == "warm", ready)
+    }
+    v.row("look_row2", row) { mut v =>
+        button(mut v, "Cinema", .CamLookPreset("cinema".clone()), s.cam_look_preset == "cinema", ready)
+        button(mut v, "B&W", .CamLookPreset("bw".clone()), s.cam_look_preset == "bw", ready)
+        button(mut v, "Balanced", .CamLookPreset("balanced".clone()), s.cam_look_preset == "balanced", ready)
+    }
+
+    ui.kit.divider_h(mut v, "look_div", .Dark)
+
+    v.row("li_head", row) { mut v =>
+        v.text("li_lbl", "Intensity", label)
+        v.space()
+        v.text("li_val", fmt_pct(s.cam_look_intensity), val_style)
+    }
+    ui.kit.slider(
+        mut v, "look_intensity", "Intensity", s.cam_look_intensity,
+        ui.kit.SliderSpec { min: 0.0, max: 1.0, step: 0.02, width: slider_w, disabled: !ready },
+        .Dark, |val| Msg.CamLookIntensity(val),
+    )
+
+    v.row("lw_head", row) { mut v =>
+        v.text("lw_lbl", "Warmth", label)
+        v.space()
+        v.text("lw_val", fmt_signed_ratio_pct(s.cam_look_warmth, 0.30), val_style)
+    }
+    ui.kit.slider(
+        mut v, "look_warmth", "Warmth", s.cam_look_warmth,
+        ui.kit.SliderSpec { min: -0.30, max: 0.30, step: 0.01, width: slider_w, disabled: !ready },
+        .Dark, |val| Msg.CamLookWarmth(val),
+    )
+
+    v.row("lb_head", row) { mut v =>
+        v.text("lb_lbl", "Brightness", label)
+        v.space()
+        v.text("lb_val", fmt_signed_ratio_pct(s.cam_look_brightness, 0.25), val_style)
+    }
+    ui.kit.slider(
+        mut v, "look_brightness", "Brightness", s.cam_look_brightness,
+        ui.kit.SliderSpec { min: -0.25, max: 0.25, step: 0.01, width: slider_w, disabled: !ready },
+        .Dark, |val| Msg.CamLookBrightness(val),
+    )
+
+    v.row("lv_head", row) { mut v =>
+        v.text("lv_lbl", "Vignette", label)
+        v.space()
+        v.text("lv_val", fmt_pct(s.cam_look_vignette / 0.60), val_style)
+    }
+    ui.kit.slider(
+        mut v, "look_vignette", "Vignette", s.cam_look_vignette,
+        ui.kit.SliderSpec { min: 0.0, max: 0.60, step: 0.02, width: slider_w, disabled: !ready },
+        .Dark, |val| Msg.CamLookVignette(val),
+    )
+
+    v.text_box("look_tip", "Rendered live on phone GPU for preview, recording & webcam.", .Fill, .Hug, muted)
+}
+
 fn monitor_panel(s: State, mut v: ui.View<Msg>, width: f32) {
     let muted = muted_text(mut v)
     let label = v.style(ui.Style { font: ui.Font.sized(15.0, ui.FACE_MEDIUM) })
     let row = ui.Box { gap: 8.0, align: .Center }
     let panel = v.style(ui.Style { bg: .Some(color(0x1d1c1f)), pad: ui.Insets.all(16.0), radius: 10.0 })
+    let tab_track = v.style(ui.Style {
+        bg: .Some(color(0x121214)), pad: ui.Insets.all(3.0), radius: 8.0,
+        border_w: 1.0, border: .Some(color(0x2e2c32))
+    })
     let edit = editable(s)
+    let show_cam_tabs = s.cam_controls && (s.mode == .Preview || s.mode == .Record)
+    let active_tab = if show_cam_tabs { s.cam_tab } else { 0u64 }
     let left = ui.Sizing.Fixed(if width < 420.0 { 88.0 } else { 104.0 })
     let meter_width = if width < 420.0 { 4.0 } else { 6.0 }
     let gap = if width < 420.0 { 2.0 } else { 4.0 }
     v.col("controls", ui.Box { style: panel, gap: 12.0 }) { mut v =>
-        v.row("view", row) { mut v =>
-            v.text_box("where", "Preview", left, .Hug, label)
-            button(mut v, "In app", .View(true), s.embedded, edit)
-            button(mut v, "Separate", .View(false), !s.embedded, edit)
-        }
-        v.row("webcam", row) { mut v =>
-            v.text_box("vcam_label", "Webcam", left, .Hug, label)
-            button(mut v, "Off", .Webcam(false), !s.vcam, edit)
-            button(mut v, "Meet / Zoom", .Webcam(true), s.vcam, edit)
-        }
-        if s.vcam {
-            let vcam_style = if s.vcam_dev.is_empty() {
-                v.style(ui.Style { color: .Some(color(0xecc177)), font: ui.Font.sized(12.0, 0) })
-            } else {
-                muted
-            }
-            v.text_box("vcam_tip", vcam_tip_text(s.vcam_dev, s.rotation, s.mode), .Fill, .Hug, vcam_style)
-        }
-        v.row("lens", row) { mut v =>
-            v.text_box("camera", "Camera", left, .Hug, label)
-            button(mut v, "Rear", .Lens(false), !s.front, edit)
-            button(mut v, "Front", .Lens(true), s.front, edit)
-        }
-        v.row("angle", row) { mut v =>
-            v.text_box("rotation", "Rotate", left, .Hug, label)
-            for i in 0..4u64 {
-                let angle = i * 90
-                button(mut v, "${angle}°", .Rotate(angle), s.rotation == angle, edit)
+        if show_cam_tabs {
+            v.row("side_tabs", ui.Box { w: .Fill, style: tab_track, gap: 4.0, align: .Center }) { mut v =>
+                tab_button(mut v, "stab_setup", "Setup", .CamTab(0), active_tab == 0u64, true, false)
+                tab_button(mut v, "stab_cam", "Camera", .CamTab(1), active_tab == 1u64, true, false)
+                tab_button(mut v, "stab_looks", "Looks", .CamTab(2), active_tab == 2u64, true, false)
             }
         }
-        v.row("resolution", row) { mut v =>
-            v.text_box("quality", "Resolution", left, .Hug, label)
-            button(mut v, "720p", .Quality(720), s.quality == 720, edit)
-            button(mut v, "1080p", .Quality(1080), s.quality == 1080, edit)
-        }
-        v.row("bitrate", row) { mut v =>
-            v.text_box("rate", "Max Mbps", left, .Hug, label)
-            button(mut v, "4", .Bitrate(4), s.bitrate == 4, edit)
-            button(mut v, "8", .Bitrate(8), s.bitrate == 8, edit)
-            button(mut v, "12", .Bitrate(12), s.bitrate == 12, edit)
-            button(mut v, "16", .Bitrate(16), s.bitrate == 16, edit)
-            button(mut v, "24", .Bitrate(24), s.bitrate == 24, edit)
-        }
-        ui.kit.divider_h(mut v, "split", .Dark)
-        v.row("input", row) { mut v =>
-            v.text_box("mic", "Microphone", left, .Hug, label)
-            button(mut v, "Phone", .Mic(true), s.phone, edit)
-            button(mut v, "Laptop", .Mic(false), !s.phone, edit)
-        }
-        v.row("meter", ui.Box { gap: gap, align: .Center }) { mut v =>
-            for i in 0..20u64 {
-                let lit = s.metering && s.level > i * 3
-                let rgb = if !lit { 0x4a464cu32 } else if i >= 18 { 0xff867cu32 }
-                    else if i >= 16 { 0xecc177u32 } else { 0x8bdbb9u32 }
-                let bar = v.style(ui.Style { bg: .Some(color(rgb)), radius: 2.0 })
-                v.rect("bar$i", ui.Box { style: bar, w: .Fixed(meter_width), h: .Fixed(13.0) })
+        if active_tab == 1u64 {
+            camera_controls_body(s, mut v, width)
+        } else if active_tab == 2u64 {
+            looks_controls_body(s, mut v, width)
+        } else {
+            v.row("view", row) { mut v =>
+                v.text_box("where", "Preview", left, .Hug, label)
+                button(mut v, "In app", .View(true), s.embedded, edit)
+                button(mut v, "Separate", .View(false), !s.embedded, edit)
             }
-            let db = if !s.metering { "— dBFS" } else if s.level == 60 { "0 dBFS" }
-                else if s.level == 0 { "≤ -60 dBFS" } else { "-${60u64 - s.level} dBFS" }
-            v.text_box("db", db, .Fixed(78.0), .Hug, muted)
-        }
-        v.row("monitor", row) { mut v =>
-            v.text_box("live", "Preview mic", left, .Hug, label)
-            button(mut v, "Off", .MonitorMic(.Off), s.monitor == .Off, edit)
-            button(mut v, "Meter", .MonitorMic(.Meter), s.monitor == .Meter, edit)
-            button(mut v, "Listen", .MonitorMic(.Listen), s.monitor == .Listen, edit)
-        }
-        v.row("check", row) { mut v =>
-            v.text("tip", if s.mode == .Record { "Recording with mic · playback off" }
-                else { "Use headphones to listen live." }, muted)
-            v.space()
-            v.row("test", ui.Box { w: .Fixed(102.0) }) { mut v =>
-                button(mut v, "Test mic", .Start(.Test), false, edit && (s.link == .Ready || !s.phone))
+            v.row("webcam", row) { mut v =>
+                v.text_box("vcam_label", "Webcam", left, .Hug, label)
+                button(mut v, "Off", .Webcam(false), !s.vcam, edit)
+                button(mut v, "Meet / Zoom", .Webcam(true), s.vcam, edit)
+            }
+            if s.vcam {
+                let vcam_style = if s.vcam_dev.is_empty() {
+                    v.style(ui.Style { color: .Some(color(0xecc177)), font: ui.Font.sized(12.0, 0) })
+                } else {
+                    muted
+                }
+                v.text_box("vcam_tip", vcam_tip_text(s.vcam_dev, s.rotation, s.mode), .Fill, .Hug, vcam_style)
+            }
+            v.row("lens", row) { mut v =>
+                v.text_box("camera", "Camera", left, .Hug, label)
+                button(mut v, "Rear", .Lens(false), !s.front, edit)
+                button(mut v, "Front", .Lens(true), s.front, edit)
+            }
+            v.row("angle", row) { mut v =>
+                v.text_box("rotation", "Rotate", left, .Hug, label)
+                for i in 0..4u64 {
+                    let angle = i * 90
+                    button(mut v, "${angle}°", .Rotate(angle), s.rotation == angle, edit)
+                }
+            }
+            v.row("resolution", row) { mut v =>
+                v.text_box("quality", "Resolution", left, .Hug, label)
+                button(mut v, "720p", .Quality(720), s.quality == 720, edit)
+                button(mut v, "1080p", .Quality(1080), s.quality == 1080, edit)
+            }
+            v.row("bitrate", row) { mut v =>
+                v.text_box("rate", "Max Mbps", left, .Hug, label)
+                button(mut v, "4", .Bitrate(4), s.bitrate == 4, edit)
+                button(mut v, "8", .Bitrate(8), s.bitrate == 8, edit)
+                button(mut v, "12", .Bitrate(12), s.bitrate == 12, edit)
+                button(mut v, "16", .Bitrate(16), s.bitrate == 16, edit)
+                button(mut v, "24", .Bitrate(24), s.bitrate == 24, edit)
+            }
+            ui.kit.divider_h(mut v, "split", .Dark)
+            v.row("input", row) { mut v =>
+                v.text_box("mic", "Microphone", left, .Hug, label)
+                button(mut v, "Phone", .Mic(true), s.phone, edit)
+                button(mut v, "Laptop", .Mic(false), !s.phone, edit)
+            }
+            v.row("meter", ui.Box { gap: gap, align: .Center }) { mut v =>
+                for i in 0..20u64 {
+                    let lit = s.metering && s.level > i * 3
+                    let rgb = if !lit { 0x4a464cu32 } else if i >= 18 { 0xff867cu32 }
+                        else if i >= 16 { 0xecc177u32 } else { 0x8bdbb9u32 }
+                    let bar = v.style(ui.Style { bg: .Some(color(rgb)), radius: 2.0 })
+                    v.rect("bar$i", ui.Box { style: bar, w: .Fixed(meter_width), h: .Fixed(13.0) })
+                }
+                let db = if !s.metering { "— dBFS" } else if s.level == 60 { "0 dBFS" }
+                    else if s.level == 0 { "≤ -60 dBFS" } else { "-${60u64 - s.level} dBFS" }
+                v.text_box("db", db, .Fixed(78.0), .Hug, muted)
+            }
+            v.row("monitor", row) { mut v =>
+                v.text_box("live", "Preview mic", left, .Hug, label)
+                button(mut v, "Off", .MonitorMic(.Off), s.monitor == .Off, edit)
+                button(mut v, "Meter", .MonitorMic(.Meter), s.monitor == .Meter, edit)
+                button(mut v, "Listen", .MonitorMic(.Listen), s.monitor == .Listen, edit)
+            }
+            v.row("check", row) { mut v =>
+                v.text("tip", if s.mode == .Record { "Recording with mic · playback off" }
+                    else { "Use headphones to listen live." }, muted)
+                v.space()
+                v.row("test", ui.Box { w: .Fixed(102.0) }) { mut v =>
+                    button(mut v, "Test mic", .Start(.Test), false, edit && (s.link == .Ready || !s.phone))
+                }
             }
         }
     }
@@ -262,7 +463,20 @@ fn camera_panel(s: State, mut v: ui.View<Msg>, width: f32, stage_h: f32, gap: f3
     v.col("camera_view", ui.Box { w: .Fixed(width), gap: gap }) { mut v =>
         v.col("screen", ui.Box { w: .Fill, h: .Fixed(h), style: screen, align: .Center, justify: .Center, gap: 10.0 }) { mut v =>
             if !s.image.is_none() && !s.stopping {
-                v.image("frame", ui.Size { w: frame_w, h: frame_h }, s.image)
+                if live_controls_ready(s) && s.cam_focus_supported {
+                    v.stack("frame_touch", ui.Box { w: .Fixed(frame_w), h: .Fixed(frame_h) }) { mut v =>
+                        v.image("frame", ui.Size { w: frame_w, h: frame_h }, s.image)
+                        v.on_drag(|ev| {
+                            if ev.kind == .Start {
+                                .Some(Msg.CamFocus(ev.ratio_x(), ev.ratio_y()))
+                            } else {
+                                .None
+                            }
+                        })
+                    }
+                } else {
+                    v.image("frame", ui.Size { w: frame_w, h: frame_h }, s.image)
+                }
             } else {
                 let hint = if testing { "Microphone test" } else if s.stopping { "Finishing…" }
                     else if active || preview { if s.embedded { "Starting camera…" } else { "Camera in separate window" } }

@@ -1380,5 +1380,380 @@ class CompanionLoopbackTLSTests(unittest.TestCase):
             self.assertFalse(qr_out.exists())
 
 
+class CameraControlsTests(unittest.TestCase):
+    def test_send_control_cmd_focus_and_look(self):
+        sock = FakePartialSocket(b"")
+        cp.send_control_cmd(sock, "set_focus", x=0.25, y=0.75)
+        cp.send_control_cmd(sock, "set_focus", reset=True)
+        for preset in cp.STUDIO_LOOK_PRESETS:
+            cp.send_control_cmd(sock, "set_look", preset=preset)
+        cp.send_control_cmd(
+            sock, "set_look",
+            preset="cinema", intensity=0.85, brightness=-0.1, warmth=0.15, vignette=0.35,
+        )
+
+        reader = FakePartialSocket(bytes(sock.sent))
+        received = []
+        for _ in range(10):
+            mtype, _pts, pld = cp.recv_frame(reader)
+            self.assertEqual(mtype, cp.MSG_CTRL)
+            received.append(cp.parse_ctrl(pld))
+
+        self.assertEqual(received[0], {"type": "set_focus", "x": 0.25, "y": 0.75})
+        self.assertEqual(received[1], {"type": "set_focus", "reset": True})
+        self.assertEqual(
+            [r["preset"] for r in received[2:9]],
+            list(cp.STUDIO_LOOK_PRESETS),
+        )
+        self.assertEqual(
+            received[9],
+            {
+                "type": "set_look",
+                "preset": "cinema",
+                "intensity": 0.85,
+                "brightness": -0.1,
+                "warmth": 0.15,
+                "vignette": 0.35,
+            },
+        )
+
+        invalid_calls = [
+            ("set_focus", {}),
+            ("set_focus", {"reset": False}),
+            ("set_focus", {"reset": True, "x": 0.5, "y": 0.5}),
+            ("set_focus", {"x": -0.01, "y": 0.5}),
+            ("set_focus", {"x": 0.5, "y": 1.01}),
+            ("set_focus", {"x": float("nan"), "y": 0.5}),
+            ("set_focus", {"x": True, "y": 0.5}),
+            ("set_look", {}),
+            ("set_look", {"preset": "unknown"}),
+            ("set_look", {"preset": 123}),
+            ("set_look", {"intensity": 1.5}),
+            ("set_look", {"brightness": -0.3}),
+            ("set_look", {"warmth": float("inf")}),
+            ("set_look", {"vignette": -0.01}),
+            ("set_look", {"vignette": True}),
+            ("set_look", {"extra": 1}),
+        ]
+        for cmd_type, kwargs in invalid_calls:
+            with self.assertRaises(cp.CompanionError, msg=f"{cmd_type} {kwargs}"):
+                cp.send_control_cmd(sock, cmd_type, **kwargs)
+
+    def test_parse_camera_state_clamps_and_validates(self):
+        parsed = cp._parse_camera_state({
+            "type": "camera_state",
+            "source": "caps",
+            "min_zoom": 0.5,
+            "max_zoom": 10.0,
+            "zoom": 15.0,
+            "exposure_min": -12,
+            "exposure_max": 12,
+            "exposure_ev": -50,
+            "exposure_step": 0.25,
+            "torch_supported": False,
+            "torch": True,
+            "focus_supported": True,
+            "ae_af_locked": True,
+            "mirror_front": False,
+            "look": {
+                "preset": "warm",
+                "intensity": 0.75,
+                "brightness": -0.1,
+                "warmth": 0.2,
+                "vignette": 0.3,
+                "ignored": "x",
+            },
+        })
+        self.assertEqual(parsed["source"], "caps")
+        self.assertEqual(parsed["zoom"], 10.0)
+        self.assertEqual(parsed["exposure_ev"], -12)
+        self.assertEqual(parsed["exposure_step"], 0.25)
+        self.assertFalse(parsed["torch_supported"])
+        self.assertFalse(parsed["torch"])
+        self.assertTrue(parsed["focus_supported"])
+        self.assertTrue(parsed["ae_af_locked"])
+        self.assertFalse(parsed["mirror_front"])
+        self.assertEqual(
+            parsed["look"],
+            {"preset": "warm", "intensity": 0.75, "brightness": -0.1, "warmth": 0.2, "vignette": 0.3},
+        )
+
+        # Invalid look values and non-dict inputs are dropped safely.
+        self.assertEqual(cp._parse_camera_state("bad"), {})
+        bad = cp._parse_camera_state({
+            "source": "bogus",
+            "zoom": float("nan"),
+            "exposure_ev": True,
+            "exposure_step": 0.0,
+            "torch_supported": "yes",
+            "look": {"preset": "nope", "intensity": 99.0},
+        })
+        self.assertEqual(bad, {})
+
+    def test_stdin_command_reader_partial_lines_and_stops(self):
+        rfd, wfd = os.pipe()
+        try:
+            reader = cp._StdinCommandReader(fd=rfd)
+            os.write(wfd, b'{"type":"set_zoom","rat')
+            stop, cmds = reader.poll()
+            self.assertFalse(stop)
+            self.assertEqual(cmds, [])
+
+            os.write(wfd, b'io":2.5}\n{"type":"set_torch","enabled":true}\n')
+            stop, cmds = reader.poll()
+            self.assertFalse(stop)
+            self.assertEqual(cmds, [
+                {"type": "set_zoom", "ratio": 2.5},
+                {"type": "set_torch", "enabled": True},
+            ])
+
+            os.write(wfd, b'{"type":"set_lock","locked":true}\n{"type":"stop"}\n')
+            stop, cmds = reader.poll()
+            self.assertTrue(stop)
+            self.assertEqual(cmds, [{"type": "set_lock", "locked": True}])
+        finally:
+            os.close(rfd)
+            os.close(wfd)
+
+        # Legacy non-JSON input still triggers stop.
+        rfd2, wfd2 = os.pipe()
+        try:
+            reader2 = cp._StdinCommandReader(fd=rfd2)
+            os.write(wfd2, b"stop\n")
+            stop, cmds = reader2.poll()
+            self.assertTrue(stop)
+            self.assertEqual(cmds, [])
+        finally:
+            os.close(rfd2)
+            os.close(wfd2)
+
+    def test_control_dispatcher_coalesces_merges_and_filters_acks(self):
+        sock = FakePartialSocket(b"")
+        emitted = []
+        with tempfile.TemporaryDirectory() as tmp:
+            disp = cp._ControlDispatcher(sock, True, emitted.append, session_dir=tmp, min_interval=0.2)
+            # First zoom sends immediately; next two coalesce into one pending update.
+            disp.submit({"type": "set_zoom", "ratio": 1.2})
+            disp.submit({"type": "set_zoom", "ratio": 1.4})
+            disp.submit({"type": "set_zoom", "ratio": 1.8})
+            # Partial look merges while throttled.
+            disp.submit({"type": "set_look", "preset": "cinema"})
+            disp.submit({"type": "set_look", "warmth": 0.1})
+            disp.submit({"type": "set_look", "brightness": -0.05})
+            # Discrete command sends immediately.
+            disp.submit({"type": "set_torch", "enabled": True})
+
+            # Ack for coalesced zoom is suppressed during active drag.
+            disp.handle_peer_state({"source": "ack", "zoom": 1.2}, is_ack=True, cmd="set_zoom")
+            self.assertEqual(emitted, [])
+
+            # Ack for discrete torch passes through immediately.
+            disp.handle_peer_state({"source": "ack", "torch_supported": True, "torch": True}, is_ack=True, cmd="set_torch")
+            self.assertEqual(len(emitted), 1)
+            self.assertTrue(emitted[0].startswith("cam_state "))
+
+            # Phone-originated update always passes through.
+            disp.handle_peer_state({"source": "phone", "zoom": 2.0}, is_ack=False)
+            self.assertEqual(len(emitted), 2)
+
+            disp.flush(force=True)
+            reader = FakePartialSocket(bytes(sock.sent))
+            msgs = []
+            for _ in range(5):
+                _, _, pld = cp.recv_frame(reader)
+                msgs.append(cp.parse_ctrl(pld))
+            self.assertEqual(msgs[0], {"type": "set_zoom", "ratio": 1.2})
+            self.assertEqual(msgs[1], {"type": "set_look", "preset": "cinema"})
+            self.assertEqual(msgs[2], {"type": "set_torch", "enabled": True})
+            self.assertEqual(msgs[3], {"type": "set_zoom", "ratio": 1.8})
+            self.assertEqual(msgs[4], {"type": "set_look", "warmth": 0.1, "brightness": -0.05})
+
+            # Saved atomic snapshot exists in session_dir.
+            self.assertTrue((Path(tmp) / "camera_state").is_file())
+
+    def test_end_to_end_live_controls_over_mtls_stdin(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            tls_dir = Path(tmp) / "tls"
+            laptop_crt, _laptop_key, _laptop_fp = cp.ensure_identity(tls_dir)
+            laptop_pem = laptop_crt.read_text(encoding="ascii")
+            phone_crt, phone_key, phone_pem, phone_fp = _generate_cert(Path(tmp) / "phone")
+            ids = {
+                "laptop_pem": laptop_pem,
+                "phone_crt": phone_crt,
+                "phone_key": phone_key,
+                "phone_pem": phone_pem,
+                "phone_fp": phone_fp,
+            }
+
+            store = cp.PairedStore(tls_dir)
+            received_cmds = []
+            cmds_event = threading.Event()
+
+            device_id = ids["phone_fp"][:16]
+
+            class ControlMockPhone(MockPhoneServer):
+                def _handle_conn(self, raw):
+                    conn = None
+                    try:
+                        raw.settimeout(5.0)
+                        conn = self.ctx.wrap_socket(raw, server_side=True)
+                        mtype, _, pld = cp.recv_frame(conn)
+                        msg = cp.parse_ctrl(pld)
+                        if msg.get("type") != "hello":
+                            return
+                        cp.send_ctrl(conn, {
+                            "type": "hello_ok",
+                            "v": 1,
+                            "device_id": device_id,
+                            "name": "MockM56",
+                            "capabilities": {
+                                "video": ["720", "1080"],
+                                "fps": 30,
+                                "bitrates": [4, 8, 12, 16, 24],
+                                "audio_hz": 48000,
+                                "rotation_egl": True,
+                                "studio_controls": True,
+                                "studio_looks": True,
+                            },
+                        })
+                        mtype, _, pld = cp.recv_frame(conn)
+                        start_msg = cp.parse_ctrl(pld)
+                        if start_msg.get("type") != "start":
+                            return
+                        cp.send_ctrl(conn, {
+                            "type": "started",
+                            "width": 1280,
+                            "height": 720,
+                            "fps": 30,
+                            "audio": False,
+                        })
+                        cp.send_ctrl(conn, {
+                            "type": "camera_state",
+                            "source": "caps",
+                            "min_zoom": 0.5,
+                            "max_zoom": 10.0,
+                            "zoom": 1.0,
+                            "exposure_min": -12,
+                            "exposure_max": 12,
+                            "exposure_ev": 0,
+                            "exposure_step": 0.3333,
+                            "torch_supported": True,
+                            "torch": False,
+                            "focus_supported": True,
+                            "ae_af_locked": False,
+                            "mirror_front": True,
+                            "look": {
+                                "preset": "natural",
+                                "intensity": 0.75,
+                                "brightness": 0.0,
+                                "warmth": 0.0,
+                                "vignette": 0.0,
+                            },
+                        })
+                        while not self.stop_event.is_set():
+                            mtype, _, pld = cp.recv_frame(conn)
+                            if mtype == cp.MSG_HEARTBEAT:
+                                continue
+                            ctrl = cp.parse_ctrl(pld)
+                            ctype = ctrl.get("type")
+                            if ctype == "stop":
+                                cp.send_ctrl(conn, {"type": "stopped", "reason": "requested"})
+                                return
+                            received_cmds.append(ctrl)
+                            cp.send_ctrl(conn, {
+                                "type": "control_ok",
+                                "cmd": ctype,
+                                "state": {"source": "ack", "zoom": 2.0, "torch_supported": True, "torch": True},
+                            })
+                            if len(received_cmds) == 7:
+                                cp.send_ctrl(conn, {
+                                    "type": "camera_state",
+                                    "source": "phone",
+                                    "zoom": 3.0,
+                                })
+                                cmds_event.set()
+                    except (EOFError, OSError, ssl.SSLError):
+                        return
+                    finally:
+                        if conn is not None:
+                            try:
+                                conn.close()
+                            except OSError:
+                                pass
+                        try:
+                            raw.close()
+                        except OSError:
+                            pass
+
+            server = ControlMockPhone(
+                ids["phone_crt"], ids["phone_key"],
+                trusted_client_pems=[ids["laptop_pem"]],
+            ).start()
+            try:
+                store.upsert(
+                    device_id, "MockM56", ids["phone_pem"], ids["phone_fp"],
+                    ip="127.0.0.1", port=server.port,
+                )
+                script = str(Path(cp.__file__).resolve())
+                proc = sp.Popen(
+                    [sys.executable, "-B", script, "session",
+                     "--tls-dir", str(tls_dir),
+                     "preview", "back", "0", "phone", "720", "8", "embedded", "off",
+                     f"127.0.0.1:{server.port}"],
+                    stdin=sp.PIPE, stdout=sp.PIPE, stderr=sp.PIPE, text=True, bufsize=1,
+                )
+                try:
+                    lines = []
+                    got_caps = False
+                    deadline = time.monotonic() + 5.0
+                    while not got_caps and time.monotonic() < deadline:
+                        line = proc.stdout.readline()
+                        if not line:
+                            break
+                        lines.append(line.strip())
+                        if line.startswith("cam_state ") and '"source":"caps"' in line:
+                            got_caps = True
+                    self.assertTrue(got_caps, f"Never received caps cam_state; got: {lines}")
+
+                    for cmd in (
+                        {"type": "set_zoom", "ratio": 2.0},
+                        {"type": "set_exposure", "ev": -2},
+                        {"type": "set_focus", "x": 0.4, "y": 0.6},
+                        {"type": "set_focus", "reset": True},
+                        {"type": "set_torch", "enabled": True},
+                        {"type": "set_lock", "locked": True},
+                        {"type": "set_look", "preset": "cinema", "intensity": 0.9},
+                    ):
+                        proc.stdin.write(json.dumps(cmd) + "\n")
+                    proc.stdin.flush()
+
+                    self.assertTrue(cmds_event.wait(timeout=5.0), f"Only got: {received_cmds}")
+                    proc.stdin.write('{"type":"stop"}\n')
+                    proc.stdin.flush()
+                    out, err = proc.communicate(timeout=5.0)
+                    self.assertEqual(proc.returncode, 0, out + err)
+                    all_out = "\n".join(lines) + "\n" + out
+                    self.assertIn('"source":"phone"', all_out)
+                    self.assertIn('"zoom":3.0', all_out)
+                    self.assertEqual(
+                        received_cmds,
+                        [
+                            {"type": "set_zoom", "ratio": 2.0},
+                            {"type": "set_exposure", "ev": -2},
+                            {"type": "set_focus", "x": 0.4, "y": 0.6},
+                            {"type": "set_focus", "reset": True},
+                            {"type": "set_torch", "enabled": True},
+                            {"type": "set_lock", "locked": True},
+                            {"type": "set_look", "preset": "cinema", "intensity": 0.9},
+                        ],
+                    )
+                finally:
+                    if proc.poll() is None:
+                        proc.kill()
+                        proc.wait()
+            finally:
+                server.close()
+
+
 if __name__ == "__main__":
     unittest.main()

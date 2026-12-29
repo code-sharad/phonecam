@@ -411,6 +411,7 @@ class WebRtcStreamer(
     fun setExposureEv(ev: Int) = mediaStreamer?.setExposureEv(ev)
     fun setAeAfLocked(locked: Boolean) = mediaStreamer?.setAeAfLocked(locked)
     fun setFocusPoint(normX: Float, normY: Float) = mediaStreamer?.setFocusPoint(normX, normY)
+    fun resetFocus() = mediaStreamer?.resetFocus()
     fun setMirrorFront(enabled: Boolean) = mediaStreamer?.setMirrorFront(enabled)
     fun setLookParams(params: StudioLook.Params) = mediaStreamer?.setLookParams(params)
     fun setCompareBypass(bypass: Boolean) = mediaStreamer?.setCompareBypass(bypass)

@@ -315,6 +315,8 @@ class MediaStreamer(
         val torchSupported: Boolean = false,
         val exposureMin: Int = 0,
         val exposureMax: Int = 0,
+        val exposureStep: Float = 1f / 3f,
+        val focusSupported: Boolean = false,
     )
 
     class StreamStartException(val code: String, message: String, cause: Throwable? = null) :
@@ -611,6 +613,18 @@ class MediaStreamer(
         handler.post { triggerFocusAt(normX, normY) }
     }
 
+    fun resetFocus() {
+        if (stopped.get()) return
+        val handler = cameraHandler ?: return
+        handler.removeCallbacks(resetFocusRunnable)
+        synchronized(controlLock) {
+            manualAfMode = false
+            activeAfRegions = null
+            activeAeRegions = null
+        }
+        handler.post { applyRepeatingRequest() }
+    }
+
     fun setMirrorFront(enabled: Boolean) {
         mirrorFront = enabled
         transformDirty = true
@@ -797,6 +811,8 @@ class MediaStreamer(
 
         val zoomRange = characteristics.get(CameraCharacteristics.CONTROL_ZOOM_RATIO_RANGE)
         val evRange = characteristics.get(CameraCharacteristics.CONTROL_AE_COMPENSATION_RANGE)
+        val evStepRational = characteristics.get(CameraCharacteristics.CONTROL_AE_COMPENSATION_STEP)
+        val evStep = evStepRational?.toFloat()?.takeIf { it.isFinite() && it > 0f } ?: (1f / 3f)
         val flashAvailable = (config.lens == "back") &&
             (characteristics.get(CameraCharacteristics.FLASH_INFO_AVAILABLE) == true)
 
@@ -819,6 +835,8 @@ class MediaStreamer(
                 torchSupported = torchSupported,
                 exposureMin = exposureMin,
                 exposureMax = exposureMax,
+                exposureStep = evStep,
+                focusSupported = maxAfRegions > 0 || maxAeRegions > 0,
             )
         }
 

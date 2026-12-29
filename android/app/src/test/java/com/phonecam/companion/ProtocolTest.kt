@@ -98,4 +98,109 @@ class ProtocolTest {
         assertFalse(Protocol.constantTimeEquals("abcdef", "abcdeg"))
         assertFalse(Protocol.constantTimeEquals("abcdef", "abcde"))
     }
+
+    @Test
+    fun parseFocusCommandValidatesPointAndReset() {
+        assertEquals(Protocol.FocusCommand.Reset, Protocol.parseFocusCommand(true, null, null))
+        assertEquals(
+            Protocol.FocusCommand.Point(0.25f, 0.75f),
+            Protocol.parseFocusCommand(false, 0.25, 0.75),
+        )
+        assertEquals(
+            Protocol.FocusCommand.Point(0f, 1f),
+            Protocol.parseFocusCommand(false, 0.0, 1.0),
+        )
+        assertNull(Protocol.parseFocusCommand(false, null, 0.5))
+        assertNull(Protocol.parseFocusCommand(false, 0.5, null))
+        assertNull(Protocol.parseFocusCommand(false, -0.01, 0.5))
+        assertNull(Protocol.parseFocusCommand(false, 0.5, 1.01))
+        assertNull(Protocol.parseFocusCommand(false, Double.NaN, 0.5))
+        assertNull(Protocol.parseFocusCommand(false, 0.5, Double.POSITIVE_INFINITY))
+    }
+
+    @Test
+    fun sanitizeZoomAndExposureClampAndRejectInvalid() {
+        assertEquals(2.5f, Protocol.sanitizeZoomRatio(2.5, 0.5f, 10f)!!, 1e-6f)
+        assertEquals(0.5f, Protocol.sanitizeZoomRatio(0.1, 0.5f, 10f)!!, 1e-6f)
+        assertEquals(10f, Protocol.sanitizeZoomRatio(50.0, 0.5f, 10f)!!, 1e-6f)
+        assertNull(Protocol.sanitizeZoomRatio(null, 0.5f, 10f))
+        assertNull(Protocol.sanitizeZoomRatio(0.0, 0.5f, 10f))
+        assertNull(Protocol.sanitizeZoomRatio(-1.0, 0.5f, 10f))
+        assertNull(Protocol.sanitizeZoomRatio(Double.NaN, 0.5f, 10f))
+        assertNull(Protocol.sanitizeZoomRatio(Double.POSITIVE_INFINITY, 0.5f, 10f))
+
+        assertEquals(3, Protocol.sanitizeExposureEv(3, -12, 12))
+        assertEquals(-12, Protocol.sanitizeExposureEv(-99, -12, 12))
+        assertEquals(12, Protocol.sanitizeExposureEv(99, -12, 12))
+        assertNull(Protocol.sanitizeExposureEv(null, -12, 12))
+    }
+
+    @Test
+    fun buildCameraStateJsonIncludesCapabilitiesAndLook() {
+        val obj = Protocol.buildCameraStateJson(
+            source = "caps",
+            zoomRatio = 1.5f,
+            minZoom = 0.5f,
+            maxZoom = 10f,
+            torchSupported = false,
+            torchEnabled = true,
+            exposureEv = -2,
+            exposureMin = -12,
+            exposureMax = 12,
+            exposureStep = 0.25f,
+            focusSupported = true,
+            aeAfLocked = true,
+            mirrorFront = false,
+            look = StudioLook.Params(
+                preset = StudioLook.Preset.CINEMA,
+                intensity = 0.8f,
+                brightness = -0.1f,
+                warmth = 0.2f,
+                vignette = 0.3f,
+            ),
+        )
+        assertEquals("camera_state", obj.getString("type"))
+        assertEquals("caps", obj.getString("source"))
+        assertEquals(1.5, obj.getDouble("zoom"), 1e-6)
+        assertEquals(0.5, obj.getDouble("min_zoom"), 1e-6)
+        assertEquals(10.0, obj.getDouble("max_zoom"), 1e-6)
+        assertFalse(obj.getBoolean("torch_supported"))
+        assertFalse("torch must be false when unsupported", obj.getBoolean("torch"))
+        assertEquals(-2, obj.getInt("exposure_ev"))
+        assertEquals(-12, obj.getInt("exposure_min"))
+        assertEquals(12, obj.getInt("exposure_max"))
+        assertEquals(0.25, obj.getDouble("exposure_step"), 1e-6)
+        assertTrue(obj.getBoolean("focus_supported"))
+        assertTrue(obj.getBoolean("ae_af_locked"))
+        assertFalse(obj.getBoolean("mirror_front"))
+
+        val look = obj.getJSONObject("look")
+        assertEquals("cinema", look.getString("preset"))
+        assertEquals(0.8, look.getDouble("intensity"), 1e-6)
+        assertEquals(-0.1, look.getDouble("brightness"), 1e-6)
+        assertEquals(0.2, look.getDouble("warmth"), 1e-6)
+        assertEquals(0.3, look.getDouble("vignette"), 1e-6)
+
+        val embedded = Protocol.buildCameraStateJson(
+            source = "ack",
+            zoomRatio = 1f,
+            minZoom = 1f,
+            maxZoom = 8f,
+            torchSupported = true,
+            torchEnabled = true,
+            exposureEv = 0,
+            exposureMin = -4,
+            exposureMax = 4,
+            exposureStep = Float.NaN,
+            focusSupported = false,
+            aeAfLocked = false,
+            mirrorFront = true,
+            look = StudioLook.Params(),
+            includeType = false,
+        )
+        assertFalse(embedded.has("type"))
+        assertEquals("ack", embedded.getString("source"))
+        assertTrue(embedded.getBoolean("torch"))
+        assertEquals(1.0 / 3.0, embedded.getDouble("exposure_step"), 1e-5)
+    }
 }

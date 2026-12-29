@@ -1019,14 +1019,38 @@ def is_video_keyframe(payload, codec="h264"):
     return is_hevc_keyframe(payload) if codec == "hevc" else is_h264_keyframe(payload)
 
 
+STUDIO_LOOK_PRESETS = (
+    "natural",
+    "clean",
+    "soft_skin",
+    "warm",
+    "cinema",
+    "bw",
+    "balanced",
+)
+
 _CONTROL_CMDS = frozenset((
     "set_zoom",
     "set_torch",
     "set_exposure",
+    "set_focus",
     "set_mirror",
     "set_lock",
+    "set_look",
     "request_keyframe",
 ))
+
+_LOOK_LIMITS = {
+    "intensity": (0.0, 1.0),
+    "brightness": (-0.25, 0.25),
+    "warmth": (-0.30, 0.30),
+    "vignette": (0.0, 0.60),
+}
+
+
+def _finite_number(val):
+    return (isinstance(val, (int, float)) and not isinstance(val, bool)
+            and math.isfinite(val))
 
 
 def send_control_cmd(sock, cmd_type, **fields):
@@ -1040,8 +1064,7 @@ def send_control_cmd(sock, cmd_type, **fields):
         if set(fields) != {"ratio"}:
             raise CompanionError("set_zoom requires ratio.")
         ratio = fields["ratio"]
-        if (not isinstance(ratio, (int, float)) or isinstance(ratio, bool)
-                or not math.isfinite(ratio) or not 0.5 <= ratio <= 20.0):
+        if not _finite_number(ratio) or not 0.5 <= ratio <= 20.0:
             raise CompanionError("Invalid zoom ratio.")
         payload = {"type": "set_zoom", "ratio": float(ratio)}
     elif cmd_type == "set_torch":
@@ -1055,6 +1078,17 @@ def send_control_cmd(sock, cmd_type, **fields):
         if not isinstance(ev, int) or isinstance(ev, bool) or not -24 <= ev <= 24:
             raise CompanionError("Invalid exposure value.")
         payload = {"type": "set_exposure", "ev": ev}
+    elif cmd_type == "set_focus":
+        if fields == {"reset": True}:
+            payload = {"type": "set_focus", "reset": True}
+        elif set(fields) == {"x", "y"}:
+            fx, fy = fields["x"], fields["y"]
+            if (not _finite_number(fx) or not _finite_number(fy)
+                    or not 0.0 <= fx <= 1.0 or not 0.0 <= fy <= 1.0):
+                raise CompanionError("Invalid focus point.")
+            payload = {"type": "set_focus", "x": round(float(fx), 4), "y": round(float(fy), 4)}
+        else:
+            raise CompanionError("set_focus requires x and y in [0, 1] or reset=True.")
     elif cmd_type == "set_mirror":
         if set(fields) != {"enabled"} or not isinstance(fields["enabled"], bool):
             raise CompanionError("set_mirror requires boolean enabled.")
@@ -1063,12 +1097,250 @@ def send_control_cmd(sock, cmd_type, **fields):
         if set(fields) != {"locked"} or not isinstance(fields["locked"], bool):
             raise CompanionError("set_lock requires boolean locked.")
         payload = {"type": "set_lock", "locked": fields["locked"]}
+    elif cmd_type == "set_look":
+        allowed = {"preset", *_LOOK_LIMITS.keys()}
+        if not fields or not set(fields) <= allowed:
+            raise CompanionError("set_look requires valid Studio Look parameters.")
+        payload = {"type": "set_look"}
+        if "preset" in fields:
+            preset = fields["preset"]
+            if not isinstance(preset, str) or preset not in STUDIO_LOOK_PRESETS:
+                raise CompanionError("Invalid Studio Look preset.")
+            payload["preset"] = preset
+        for key, (lo, hi) in _LOOK_LIMITS.items():
+            if key in fields:
+                val = fields[key]
+                if not _finite_number(val) or not lo <= val <= hi:
+                    raise CompanionError(f"Invalid Studio Look {key}.")
+                payload[key] = round(float(val), 4)
     else:  # request_keyframe
         if fields:
             raise CompanionError("request_keyframe does not accept fields.")
         payload = {"type": "request_keyframe"}
 
     send_ctrl(sock, payload)
+
+
+def _parse_camera_state(raw):
+    """Validate and extract bounded camera capabilities and live control values."""
+    if not isinstance(raw, dict):
+        return {}
+    out = {}
+    src = raw.get("source")
+    if isinstance(src, str) and src in ("caps", "phone", "ack"):
+        out["source"] = src
+
+    for key, lo, hi in (
+        ("min_zoom", 0.25, 20.0),
+        ("max_zoom", 0.25, 20.0),
+        ("zoom", 0.25, 20.0),
+    ):
+        val = raw.get(key)
+        if _finite_number(val) and lo <= val <= hi:
+            out[key] = round(float(val), 3)
+    if "min_zoom" in out and "max_zoom" in out and out["max_zoom"] < out["min_zoom"]:
+        out["max_zoom"] = out["min_zoom"]
+    if "zoom" in out and "min_zoom" in out and "max_zoom" in out:
+        out["zoom"] = max(out["min_zoom"], min(out["max_zoom"], out["zoom"]))
+
+    for key in ("exposure_min", "exposure_max"):
+        val = raw.get(key)
+        if type(val) is int and -24 <= val <= 24:
+            out[key] = val
+    if "exposure_min" in out and "exposure_max" in out and out["exposure_max"] < out["exposure_min"]:
+        out["exposure_max"] = out["exposure_min"]
+    ev = raw.get("exposure_ev")
+    if type(ev) is int and -1000 <= ev <= 1000:
+        if "exposure_min" in out and "exposure_max" in out:
+            out["exposure_ev"] = max(out["exposure_min"], min(out["exposure_max"], ev))
+        elif -24 <= ev <= 24:
+            out["exposure_ev"] = ev
+
+    step = raw.get("exposure_step")
+    if _finite_number(step) and 0.01 <= step <= 2.0:
+        out["exposure_step"] = round(float(step), 4)
+
+    for key in ("torch_supported", "torch", "focus_supported", "ae_af_locked", "mirror_front"):
+        val = raw.get(key)
+        if isinstance(val, bool):
+            out[key] = val
+    if out.get("torch_supported") is False and "torch" in out:
+        out["torch"] = False
+
+    look_raw = raw.get("look")
+    if isinstance(look_raw, dict):
+        look = {}
+        preset = look_raw.get("preset")
+        if isinstance(preset, str) and preset in STUDIO_LOOK_PRESETS:
+            look["preset"] = preset
+        for key, (lo, hi) in _LOOK_LIMITS.items():
+            val = look_raw.get(key)
+            if _finite_number(val) and lo <= val <= hi:
+                look[key] = round(float(val), 3)
+        if look:
+            out["look"] = look
+    return out
+
+
+class _StdinCommandReader:
+    """Incrementally reads newline-delimited JSON commands from stdin.
+
+    EOF requests stop. Valid JSON control commands are returned as dicts.
+    {"type":"stop"} or legacy non-JSON input also requests stop so existing
+    callers that write arbitrary bytes or close stdin continue working.
+    """
+
+    def __init__(self, fd=0, max_buf=65536):
+        self._fd = fd
+        self._max_buf = max_buf
+        self._buf = bytearray()
+
+    def poll(self):
+        """Read available bytes without blocking. Returns (stop_requested, commands)."""
+        try:
+            chunk = os.read(self._fd, 4096)
+        except BlockingIOError:
+            return False, []
+        except OSError:
+            return True, []
+        if not chunk:
+            # Flush any final buffered line on EOF before stopping.
+            cmds = self._drain_lines(final=True)
+            return True, cmds
+        self._buf.extend(chunk)
+        if len(self._buf) > self._max_buf:
+            self._buf.clear()
+            return True, []
+        return self._process_lines(final=False)
+
+    def _drain_lines(self, final=False):
+        stop, cmds = self._process_lines(final=final)
+        return [] if stop else cmds
+
+    def _process_lines(self, final=False):
+        commands = []
+        stop = False
+        while True:
+            nl = self._buf.find(b"\n")
+            if nl == -1:
+                if final and self._buf:
+                    raw_line = bytes(self._buf)
+                    self._buf.clear()
+                else:
+                    break
+            else:
+                raw_line = bytes(self._buf[:nl])
+                del self._buf[:nl + 1]
+            text = raw_line.strip()
+            if not text:
+                continue
+            if not text.startswith(b"{"):
+                stop = True
+                continue
+            try:
+                obj = json.loads(text.decode("utf-8"))
+            except (UnicodeDecodeError, ValueError):
+                stop = True
+                continue
+            if not isinstance(obj, dict):
+                stop = True
+                continue
+            if obj.get("type") == "stop":
+                stop = True
+                continue
+            commands.append(obj)
+        return stop, commands
+
+
+class _ControlDispatcher:
+    """Coalesces and throttles live camera controls sent over the mTLS TCP socket."""
+
+    _COALESCED = frozenset(("set_zoom", "set_exposure", "set_look"))
+
+    def __init__(self, sock, enabled, emit, session_dir=None, min_interval=0.033):
+        self._sock = sock
+        self._enabled = bool(enabled)
+        self._emit = emit
+        self._session_dir = session_dir
+        self._min_interval = min_interval
+        self._pending = {}
+        self._last_sent = {}
+        self._recent_local = {}
+        self._warned_unsupported = False
+
+    def submit(self, msg):
+        cmd_type = msg.get("type")
+        if not isinstance(cmd_type, str) or cmd_type not in _CONTROL_CMDS:
+            return
+        if not self._enabled:
+            if not self._warned_unsupported:
+                self._warned_unsupported = True
+                self._emit("warn Live camera controls require an updated PhoneCam Companion app.")
+            return
+        fields = {k: v for k, v in msg.items() if k != "type"}
+        if cmd_type in self._COALESCED:
+            if cmd_type == "set_look" and "set_look" in self._pending:
+                merged = dict(self._pending["set_look"])
+                merged.update(fields)
+                self._pending["set_look"] = merged
+            else:
+                self._pending[cmd_type] = fields
+            self.flush(force=False)
+        else:
+            self._send_one(cmd_type, fields)
+
+    def _send_one(self, cmd_type, fields):
+        now = time.monotonic()
+        try:
+            send_control_cmd(self._sock, cmd_type, **fields)
+            self._last_sent[cmd_type] = now
+            self._recent_local[cmd_type] = now
+        except CompanionError as exc:
+            self._emit(f"warn Ignored camera control: {exc}")
+
+    def flush(self, force=False):
+        if not self._pending:
+            return
+        now = time.monotonic()
+        for cmd_type in list(self._pending.keys()):
+            elapsed = now - self._last_sent.get(cmd_type, 0.0)
+            if force or elapsed >= self._min_interval:
+                fields = self._pending.pop(cmd_type)
+                self._send_one(cmd_type, fields)
+
+    def next_wait(self, default_wait):
+        if not self._pending:
+            return default_wait
+        now = time.monotonic()
+        soonest = default_wait
+        for cmd_type in self._pending:
+            rem = self._min_interval - (now - self._last_sent.get(cmd_type, 0.0))
+            if rem < soonest:
+                soonest = max(0.005, rem)
+        return soonest
+
+    def handle_peer_state(self, raw_state, is_ack=False, cmd=None):
+        parsed = _parse_camera_state(raw_state)
+        if not parsed:
+            return
+        # Always persist latest full state snapshot for inspection.
+        if self._session_dir:
+            _publish_atomic(
+                self._session_dir,
+                "camera_state",
+                json.dumps(parsed, separators=(",", ":"), sort_keys=True).encode("utf-8"),
+            )
+        # Skip ack echoes for coalesced slider commands while actively dragging to avoid thumb bounce.
+        if (is_ack or parsed.get("source") == "ack") and (cmd is None or cmd in self._COALESCED):
+            now = time.monotonic()
+            active_drag = (
+                (cmd in self._pending)
+                or (cmd is not None and (now - self._recent_local.get(cmd, 0.0)) < 0.25)
+                or (cmd is None and (bool(self._pending) or any((now - ts) < 0.25 for ts in self._recent_local.values())))
+            )
+            if active_drag:
+                return
+        self._emit("cam_state " + json.dumps(parsed, separators=(",", ":"), sort_keys=True))
 
 
 def _parse_stats_ctrl(ctrl):
@@ -1628,6 +1900,7 @@ def _run_webrtc_session(
     opus_path=None,
     wav_path=None,
     v4l2_device="",
+    phone_supports_controls=True,
 ):
     """Attempt WebRTC media streaming signaled over pinned mTLS TCP.
 
@@ -1846,9 +2119,12 @@ def _run_webrtc_session(
         last_level_report = 0.0
         stop_requested = False
         drain_deadline = None
+        stdin_reader = _StdinCommandReader(0) if watch_stdin else None
+        ctrl_dispatcher = _ControlDispatcher(ssock, phone_supports_controls, emit, session_dir=session_dir)
 
         while True:
             now = time.monotonic()
+            ctrl_dispatcher.flush(force=False)
             elapsed_f = now - recording_began
             elapsed_i = int(elapsed_f)
             if elapsed_i != last_sec:
@@ -1912,10 +2188,12 @@ def _run_webrtc_session(
                 should_stop = False
                 if stop_event is not None and stop_event.is_set():
                     should_stop = True
-                elif watch_stdin:
+                elif stdin_reader is not None:
                     r_stdin, _, _ = select.select([0], [], [], 0)
                     if r_stdin:
-                        should_stop = True
+                        should_stop, cmds = stdin_reader.poll()
+                        for c in cmds:
+                            ctrl_dispatcher.submit(c)
                 if should_stop:
                     stop_requested = True
                     stopped_cleanly = True
@@ -1940,21 +2218,27 @@ def _run_webrtc_session(
                     raise CompanionError("Connection lost while sending heartbeat.") from None
 
             if ssock.pending() == 0:
-                wait_limit = 0.065 if metering else 0.1
+                wait_limit = ctrl_dispatcher.next_wait(0.065 if metering else 0.1)
                 fds = [ssock]
-                if watch_stdin and not stop_requested:
+                if stdin_reader is not None and not stop_requested:
                     fds.append(0)
                 readable, _, _ = select.select(fds, [], [], wait_limit)
                 if not readable:
                     continue
                 if 0 in readable and not stop_requested:
-                    stop_requested = True
-                    stopped_cleanly = True
-                    try:
-                        send_ctrl(ssock, {"type": "stop"})
-                    except (ssl.SSLError, OSError):
-                        pass
-                    break
+                    should_stop, cmds = stdin_reader.poll()
+                    for c in cmds:
+                        ctrl_dispatcher.submit(c)
+                    if should_stop:
+                        stop_requested = True
+                        stopped_cleanly = True
+                        try:
+                            send_ctrl(ssock, {"type": "stop"})
+                        except (ssl.SSLError, OSError):
+                            pass
+                        break
+                    if ssock not in readable:
+                        continue
 
             ssock.settimeout(max(0.5, min(stall_timeout, 5.0)))
             try:
@@ -1986,6 +2270,13 @@ def _run_webrtc_session(
                                 session_dir, "stats",
                                 json.dumps(latest_stats, separators=(",", ":"), sort_keys=True).encode("utf-8"),
                             )
+                elif ctype == "camera_state":
+                    ctrl_dispatcher.handle_peer_state(ctrl, is_ack=False)
+                elif ctype == "control_ok":
+                    if isinstance(ctrl.get("state"), dict):
+                        ctrl_dispatcher.handle_peer_state(
+                            ctrl["state"], is_ack=True, cmd=ctrl.get("cmd"),
+                        )
                 elif ctype == "stopped":
                     reason = ctrl.get("reason", "requested")
                     if stop_requested or reason in ("requested", "user_stopped"):
@@ -2269,6 +2560,7 @@ def run_session(
                 opus_path=opus_path,
                 wav_path=wav_path,
                 v4l2_device=v4l2_device,
+                phone_supports_controls=phone_supports_controls,
             )
             if rtc_ran:
                 stopped_cleanly = rtc_res["stopped"]
@@ -2487,9 +2779,12 @@ def run_session(
         last_level_report = 0.0
         stop_requested = False
         drain_deadline = None
+        stdin_reader = _StdinCommandReader(0) if watch_stdin else None
+        ctrl_dispatcher = _ControlDispatcher(ssock, phone_supports_controls, emit, session_dir=session_dir)
 
         while True:
             now = time.monotonic()
+            ctrl_dispatcher.flush(force=False)
             elapsed_f = now - recording_began
             elapsed_i = int(elapsed_f)
             if elapsed_i != last_sec:
@@ -2512,10 +2807,12 @@ def run_session(
                 should_stop = False
                 if stop_event is not None and stop_event.is_set():
                     should_stop = True
-                elif watch_stdin:
+                elif stdin_reader is not None:
                     r_stdin, _, _ = select.select([0], [], [], 0)
                     if r_stdin:
-                        should_stop = True
+                        should_stop, cmds = stdin_reader.poll()
+                        for c in cmds:
+                            ctrl_dispatcher.submit(c)
                 if should_stop:
                     stop_requested = True
                     stopped_cleanly = True
@@ -2541,23 +2838,27 @@ def run_session(
                     raise CompanionError("Connection lost while sending heartbeat.") from None
 
             if ssock.pending() == 0:
-                wait_limit = 0.065 if metering else 0.1
+                wait_limit = ctrl_dispatcher.next_wait(0.065 if metering else 0.1)
                 if stop_requested:
                     wait_limit = min(wait_limit, max(0.01, drain_deadline - now))
                 fds = [ssock]
-                if watch_stdin and not stop_requested:
+                if stdin_reader is not None and not stop_requested:
                     fds.append(0)
                 readable, _, _ = select.select(fds, [], [], wait_limit)
                 if not readable:
                     continue
                 if 0 in readable and not stop_requested:
-                    stop_requested = True
-                    stopped_cleanly = True
-                    drain_deadline = time.monotonic() + 1.5
-                    try:
-                        send_ctrl(ssock, {"type": "stop"})
-                    except (ssl.SSLError, OSError):
-                        break
+                    should_stop, cmds = stdin_reader.poll()
+                    for c in cmds:
+                        ctrl_dispatcher.submit(c)
+                    if should_stop:
+                        stop_requested = True
+                        stopped_cleanly = True
+                        drain_deadline = time.monotonic() + 1.5
+                        try:
+                            send_ctrl(ssock, {"type": "stop"})
+                        except (ssl.SSLError, OSError):
+                            break
                     if ssock not in readable:
                         continue
 
@@ -2615,6 +2916,13 @@ def run_session(
                                 "stats",
                                 json.dumps(latest_stats, separators=(",", ":"), sort_keys=True).encode("utf-8"),
                             )
+                elif ctype == "camera_state":
+                    ctrl_dispatcher.handle_peer_state(ctrl, is_ack=False)
+                elif ctype == "control_ok":
+                    if isinstance(ctrl.get("state"), dict):
+                        ctrl_dispatcher.handle_peer_state(
+                            ctrl["state"], is_ack=True, cmd=ctrl.get("cmd"),
+                        )
                 elif ctype == "stopped":
                     reason = ctrl.get("reason", "requested")
                     if stop_requested or reason in ("requested", "user_stopped"):

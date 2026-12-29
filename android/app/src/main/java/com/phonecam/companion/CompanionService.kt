@@ -79,6 +79,8 @@ class CompanionService : Service() {
         val exposureEv: Int = 0,
         val exposureMin: Int = 0,
         val exposureMax: Int = 0,
+        val exposureStep: Float = 1f / 3f,
+        val focusSupported: Boolean = false,
         val aeAfLocked: Boolean = false,
         val mirrorFront: Boolean = true,
         val lookParams: StudioLook.Params = StudioLook.Params(),
@@ -554,6 +556,12 @@ class CompanionService : Service() {
     private var exposureMax: Int = 0
 
     @Volatile
+    private var exposureStep: Float = 1f / 3f
+
+    @Volatile
+    private var focusSupported: Boolean = false
+
+    @Volatile
     private var aeAfLocked: Boolean = false
 
     @Volatile
@@ -571,6 +579,43 @@ class CompanionService : Service() {
 
     @Volatile
     private var batteryTempC: Float = 0f
+
+    private val cameraStatePushPending = AtomicBoolean(false)
+
+    private val cameraStatePushRunnable = Runnable {
+        cameraStatePushPending.set(false)
+        val session = activeSession.get() ?: return@Runnable
+        if (session.isStreaming) {
+            session.asyncWriter.enqueueJson(buildCameraStateJson(source = "phone"))
+        }
+    }
+
+    private fun scheduleCameraStatePush() {
+        val session = activeSession.get() ?: return
+        if (!session.isStreaming) return
+        if (cameraStatePushPending.compareAndSet(false, true)) {
+            mainHandler.postDelayed(cameraStatePushRunnable, 80L)
+        }
+    }
+
+    private fun buildCameraStateJson(source: String, includeType: Boolean = true): JSONObject =
+        Protocol.buildCameraStateJson(
+            source = source,
+            zoomRatio = zoomRatio,
+            minZoom = minZoom,
+            maxZoom = maxZoom,
+            torchSupported = torchSupported,
+            torchEnabled = torchEnabled,
+            exposureEv = exposureEv,
+            exposureMin = exposureMin,
+            exposureMax = exposureMax,
+            exposureStep = exposureStep,
+            focusSupported = focusSupported,
+            aeAfLocked = aeAfLocked,
+            mirrorFront = mirrorFront,
+            look = lookParams,
+            includeType = includeType,
+        )
 
     private val pairingTicker = object : Runnable {
         override fun run() {
@@ -699,30 +744,34 @@ class CompanionService : Service() {
         activeSession.get()?.activeMediaStreamer?.detachPreviewSurface()
     }
 
-    fun setZoomRatio(ratio: Float) {
+    fun setZoomRatio(ratio: Float, fromRemote: Boolean = false) {
         val clamped = ratio.coerceIn(minZoom, maxZoom)
         zoomRatio = clamped
         activeSession.get()?.activeMediaStreamer?.setZoomRatio(clamped)
+        if (!fromRemote) scheduleCameraStatePush()
         publishState()
     }
 
-    fun setTorchEnabled(enabled: Boolean) {
+    fun setTorchEnabled(enabled: Boolean, fromRemote: Boolean = false) {
         val effective = enabled && torchSupported
         torchEnabled = effective
         activeSession.get()?.activeMediaStreamer?.setTorchEnabled(effective)
+        if (!fromRemote) scheduleCameraStatePush()
         publishState()
     }
 
-    fun setExposureEv(ev: Int) {
+    fun setExposureEv(ev: Int, fromRemote: Boolean = false) {
         val clamped = ev.coerceIn(exposureMin, exposureMax)
         exposureEv = clamped
         activeSession.get()?.activeMediaStreamer?.setExposureEv(clamped)
+        if (!fromRemote) scheduleCameraStatePush()
         publishState()
     }
 
-    fun setAeAfLocked(locked: Boolean) {
+    fun setAeAfLocked(locked: Boolean, fromRemote: Boolean = false) {
         aeAfLocked = locked
         activeSession.get()?.activeMediaStreamer?.setAeAfLocked(locked)
+        if (!fromRemote) scheduleCameraStatePush()
         publishState()
     }
 
@@ -733,17 +782,23 @@ class CompanionService : Service() {
         )
     }
 
-    fun setMirrorFront(enabled: Boolean) {
+    fun resetFocus() {
+        activeSession.get()?.activeMediaStreamer?.resetFocus()
+    }
+
+    fun setMirrorFront(enabled: Boolean, fromRemote: Boolean = false) {
         mirrorFront = enabled
         activeSession.get()?.activeMediaStreamer?.setMirrorFront(enabled)
+        if (!fromRemote) scheduleCameraStatePush()
         publishState()
     }
 
-    fun setLookParams(params: StudioLook.Params) {
+    fun setLookParams(params: StudioLook.Params, fromRemote: Boolean = false) {
         val clamped = params.clamped()
         lookParams = clamped
         activeSession.get()?.activeMediaStreamer?.setLookParams(clamped)
         persistLookParams(clamped)
+        if (!fromRemote) scheduleCameraStatePush()
         publishState()
     }
 
@@ -1126,6 +1181,8 @@ class CompanionService : Service() {
                         torchEnabled = false
                         exposureMin = caps.exposureMin
                         exposureMax = caps.exposureMax
+                        exposureStep = caps.exposureStep
+                        focusSupported = caps.focusSupported
                         exposureEv = 0.coerceIn(caps.exposureMin, caps.exposureMax)
                         aeAfLocked = false
                         publishState()
@@ -1181,6 +1238,9 @@ class CompanionService : Service() {
                         .put("audio_hz", started.audioHz)
                         .put("audio_channels", started.audioChannels),
                 )
+                if (config.mode != "test") {
+                    session.asyncWriter.enqueueJson(buildCameraStateJson(source = "caps"))
+                }
                 publishState()
             }
             "webrtc_offer" -> {
@@ -1243,6 +1303,8 @@ class CompanionService : Service() {
                         torchEnabled = false
                         exposureMin = caps.exposureMin
                         exposureMax = caps.exposureMax
+                        exposureStep = caps.exposureStep
+                        focusSupported = caps.focusSupported
                         exposureEv = 0.coerceIn(caps.exposureMin, caps.exposureMax)
                         aeAfLocked = false
                         publishState()
@@ -1293,6 +1355,7 @@ class CompanionService : Service() {
                         .put("audio_hz", answer.audioHz)
                         .put("audio_channels", answer.audioChannels),
                 )
+                session.asyncWriter.enqueueJson(buildCameraStateJson(source = "caps"))
                 publishState()
             }
             "stop" -> {
@@ -1308,19 +1371,50 @@ class CompanionService : Service() {
                 publishState()
             }
             "set_zoom" -> {
-                setZoomRatio(msg.optDouble("ratio", 1.0).toFloat())
+                val raw = if (msg.has("ratio") && !msg.isNull("ratio")) msg.optDouble("ratio", Double.NaN) else null
+                val sanitized = Protocol.sanitizeZoomRatio(raw, minZoom, maxZoom)
+                if (sanitized == null) {
+                    session.asyncWriter.enqueueJson(Protocol.errorJson("invalid_request", "Invalid zoom ratio."))
+                    return
+                }
+                setZoomRatio(sanitized, fromRemote = true)
                 sendControlAck(session, "set_zoom")
             }
             "set_torch" -> {
-                setTorchEnabled(msg.optBoolean("enabled", false))
+                setTorchEnabled(msg.optBoolean("enabled", false), fromRemote = true)
                 sendControlAck(session, "set_torch")
             }
             "set_exposure" -> {
-                setExposureEv(msg.optInt("ev", 0))
+                val raw = if (msg.has("ev") && !msg.isNull("ev")) {
+                    val v = msg.opt("ev")
+                    if (v is Number && v !is Double && v !is Float) v.toInt() else null
+                } else {
+                    null
+                }
+                val sanitized = Protocol.sanitizeExposureEv(raw, exposureMin, exposureMax)
+                if (sanitized == null) {
+                    session.asyncWriter.enqueueJson(Protocol.errorJson("invalid_request", "Invalid exposure value."))
+                    return
+                }
+                setExposureEv(sanitized, fromRemote = true)
                 sendControlAck(session, "set_exposure")
             }
+            "set_focus" -> {
+                val reset = msg.optBoolean("reset", false)
+                val x = if (msg.has("x") && !msg.isNull("x")) msg.optDouble("x", Double.NaN) else null
+                val y = if (msg.has("y") && !msg.isNull("y")) msg.optDouble("y", Double.NaN) else null
+                when (val cmd = Protocol.parseFocusCommand(reset, x, y)) {
+                    is Protocol.FocusCommand.Reset -> resetFocus()
+                    is Protocol.FocusCommand.Point -> setFocusPoint(cmd.x, cmd.y)
+                    null -> {
+                        session.asyncWriter.enqueueJson(Protocol.errorJson("invalid_request", "Invalid focus point."))
+                        return
+                    }
+                }
+                sendControlAck(session, "set_focus")
+            }
             "set_mirror" -> {
-                setMirrorFront(msg.optBoolean("enabled", mirrorFront))
+                setMirrorFront(msg.optBoolean("enabled", mirrorFront), fromRemote = true)
                 sendControlAck(session, "set_mirror")
             }
             "request_keyframe" -> {
@@ -1328,19 +1422,24 @@ class CompanionService : Service() {
                 sendControlAck(session, "request_keyframe")
             }
             "set_lock" -> {
-                setAeAfLocked(msg.optBoolean("locked", false))
+                setAeAfLocked(msg.optBoolean("locked", false), fromRemote = true)
                 sendControlAck(session, "set_lock")
             }
             "set_look" -> {
+                val presetRaw = if (msg.has("preset") && !msg.isNull("preset")) msg.optString("preset") else null
+                if (presetRaw != null && StudioLook.Preset.entries.none { it.id == presetRaw }) {
+                    session.asyncWriter.enqueueJson(Protocol.errorJson("invalid_request", "Invalid Studio Look preset."))
+                    return
+                }
                 val next = StudioLook.parseControlJson(
-                    preset = if (msg.has("preset") && !msg.isNull("preset")) msg.optString("preset") else null,
+                    preset = presetRaw,
                     intensity = if (msg.has("intensity") && !msg.isNull("intensity")) msg.optDouble("intensity") else null,
                     brightness = if (msg.has("brightness") && !msg.isNull("brightness")) msg.optDouble("brightness") else null,
                     warmth = if (msg.has("warmth") && !msg.isNull("warmth")) msg.optDouble("warmth") else null,
                     vignette = if (msg.has("vignette") && !msg.isNull("vignette")) msg.optDouble("vignette") else null,
                     fallback = lookParams,
                 )
-                setLookParams(next)
+                setLookParams(next, fromRemote = true)
                 sendControlAck(session, "set_look")
             }
             "ping" -> {
@@ -1370,11 +1469,14 @@ class CompanionService : Service() {
         session.asyncWriter.enqueueJson(
             JSONObject()
                 .put("type", "control_ok")
-                .put("cmd", cmd),
+                .put("cmd", cmd)
+                .put("state", buildCameraStateJson(source = "ack", includeType = false)),
         )
     }
 
     private fun resetCameraCapabilities() {
+        mainHandler.removeCallbacks(cameraStatePushRunnable)
+        cameraStatePushPending.set(false)
         minZoom = 1f
         maxZoom = 1f
         zoomRatio = 1f
@@ -1383,6 +1485,8 @@ class CompanionService : Service() {
         exposureMin = 0
         exposureMax = 0
         exposureEv = 0
+        exposureStep = 1f / 3f
+        focusSupported = false
         aeAfLocked = false
         compareBypass = false
     }
@@ -1516,6 +1620,8 @@ class CompanionService : Service() {
             exposureEv = exposureEv,
             exposureMin = exposureMin,
             exposureMax = exposureMax,
+            exposureStep = exposureStep,
+            focusSupported = focusSupported,
             aeAfLocked = aeAfLocked,
             mirrorFront = mirrorFront,
             lookParams = lookParams,

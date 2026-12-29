@@ -164,6 +164,90 @@ object Protocol {
             .put("type", "stopped")
             .put("reason", reason)
 
+    sealed class FocusCommand {
+        data class Point(val x: Float, val y: Float) : FocusCommand()
+        data object Reset : FocusCommand()
+    }
+
+    /**
+     * Validates a `set_focus` control payload. Returns [FocusCommand.Reset] when [reset] is true,
+     * [FocusCommand.Point] for finite coordinates in `[0.0, 1.0]`, or null when invalid.
+     */
+    fun parseFocusCommand(reset: Boolean, x: Double?, y: Double?): FocusCommand? {
+        if (reset) return FocusCommand.Reset
+        if (x == null || y == null || !x.isFinite() || !y.isFinite()) return null
+        if (x < 0.0 || x > 1.0 || y < 0.0 || y > 1.0) return null
+        return FocusCommand.Point(x.toFloat(), y.toFloat())
+    }
+
+    /**
+     * Validates a `set_zoom` ratio and clamps it to the active camera's `[minZoom, maxZoom]` range.
+     */
+    fun sanitizeZoomRatio(raw: Double?, minZoom: Float, maxZoom: Float): Float? {
+        if (raw == null || !raw.isFinite() || raw <= 0.0) return null
+        val safeMin = if (minZoom.isFinite() && minZoom > 0f) minZoom else 1f
+        val safeMax = if (maxZoom.isFinite() && maxZoom >= safeMin) maxZoom else safeMin
+        return raw.toFloat().coerceIn(safeMin, safeMax)
+    }
+
+    /**
+     * Clamps an exposure compensation index to the active camera's `[minEv, maxEv]` range.
+     */
+    fun sanitizeExposureEv(raw: Int?, minEv: Int, maxEv: Int): Int? {
+        if (raw == null) return null
+        val safeMax = if (maxEv >= minEv) maxEv else minEv
+        return raw.coerceIn(minEv, safeMax)
+    }
+
+    /**
+     * Builds the `camera_state` JSON payload describing hardware capabilities and active settings.
+     */
+    fun buildCameraStateJson(
+        source: String,
+        zoomRatio: Float,
+        minZoom: Float,
+        maxZoom: Float,
+        torchSupported: Boolean,
+        torchEnabled: Boolean,
+        exposureEv: Int,
+        exposureMin: Int,
+        exposureMax: Int,
+        exposureStep: Float,
+        focusSupported: Boolean,
+        aeAfLocked: Boolean,
+        mirrorFront: Boolean,
+        look: StudioLook.Params,
+        includeType: Boolean = true,
+    ): JSONObject {
+        val clampedLook = look.clamped()
+        val safeStep = if (exposureStep.isFinite() && exposureStep > 0f) exposureStep else (1f / 3f)
+        val obj = JSONObject()
+        if (includeType) obj.put("type", "camera_state")
+        obj.put("source", source)
+            .put("zoom", zoomRatio.toDouble())
+            .put("min_zoom", minZoom.toDouble())
+            .put("max_zoom", maxZoom.toDouble())
+            .put("torch_supported", torchSupported)
+            .put("torch", torchSupported && torchEnabled)
+            .put("exposure_ev", exposureEv)
+            .put("exposure_min", exposureMin)
+            .put("exposure_max", exposureMax)
+            .put("exposure_step", safeStep.toDouble())
+            .put("focus_supported", focusSupported)
+            .put("ae_af_locked", aeAfLocked)
+            .put("mirror_front", mirrorFront)
+            .put(
+                "look",
+                JSONObject()
+                    .put("preset", clampedLook.preset.id)
+                    .put("intensity", clampedLook.intensity.toDouble())
+                    .put("brightness", clampedLook.brightness.toDouble())
+                    .put("warmth", clampedLook.warmth.toDouble())
+                    .put("vignette", clampedLook.vignette.toDouble()),
+            )
+        return obj
+    }
+
     fun sha256Hex(data: ByteArray): String {
         val digest = MessageDigest.getInstance("SHA-256").digest(data)
         return toLowerHex(digest)

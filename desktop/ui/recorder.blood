@@ -11,6 +11,9 @@ namespace phonecam
     PairMsg, ConnectMsg, DisconnectMsg, ScanMsg
     SuggestPair(str), SuggestConnect(str), ConnTick
     CompAddr(str), CompCode(str), CompProbeMsg, CompPairQrMsg, CompPairCodeMsg, CompUnpairMsg, CancelQr
+    CamTab(u64), CamZoom(f32), CamEv(f32), CamTorch(bool), CamLock(bool), CamMirror(bool)
+    CamFocus(f32, f32), CamFocusReset, CamReset
+    CamLookPreset(str), CamLookIntensity(f32), CamLookWarmth(f32), CamLookBrightness(f32), CamLookVignette(f32), CamLookReset
 }
 struct State {
     link: Link
@@ -58,6 +61,27 @@ struct State {
     qr_path: str = ""
     qr_size: u64 = 240
     qr_image: ui.ImageId = ui.ImageId.none()
+    cam_controls: bool = false
+    cam_tab: u64 = 0
+    cam_zoom: f32 = 1.0
+    cam_min_zoom: f32 = 1.0
+    cam_max_zoom: f32 = 1.0
+    cam_ev: i64 = 0
+    cam_ev_min: i64 = 0
+    cam_ev_max: i64 = 0
+    cam_ev_step: f32 = 0.3333
+    cam_torch_supported: bool = false
+    cam_torch: bool = false
+    cam_focus_supported: bool = false
+    cam_focus_x: f32 = -1.0
+    cam_focus_y: f32 = -1.0
+    cam_ae_af_locked: bool = false
+    cam_mirror_front: bool = true
+    cam_look_preset: str = "natural"
+    cam_look_intensity: f32 = 0.75
+    cam_look_brightness: f32 = 0.0
+    cam_look_warmth: f32 = 0.0
+    cam_look_vignette: f32 = 0.0
 }
 
 fn preferences(s: State) -> str {
@@ -124,6 +148,184 @@ fn save_settings(dir: str, text: str) -> bool needs { std.sys.Fs } {
 
 fn editable(s: State) -> bool {
     !s.stopping && (s.mode == .Idle || s.mode == .Preview)
+}
+
+fn live_controls_ready(s: State) -> bool {
+    !s.stopping && s.cam_controls && (s.mode == .Preview || s.mode == .Record)
+}
+
+fn valid_look_preset(id: str) -> bool {
+    id == "natural" || id == "clean" || id == "soft_skin" || id == "warm"
+        || id == "cinema" || id == "bw" || id == "balanced"
+}
+
+fn clamp_f32(v: f32, lo: f32, hi: f32) -> f32 {
+    if v != v { return lo }
+    if v < lo { lo } else if v > hi { hi } else { v }
+}
+
+fn fmt_fixed_2(v: f32) -> str {
+    let scaled = std.f32.round(v * 100.0).to_i64()
+    let neg = scaled < 0i64
+    let mag = if neg { 0i64 - scaled } else { scaled }
+    let whole = mag / 100i64
+    let frac = mag % 100i64
+    let prefix = if neg && mag > 0i64 { "-" } else { "" }
+    let pad = if frac < 10i64 { "0" } else { "" }
+    "$prefix$whole.$pad$frac"
+}
+
+fn fmt_fixed_1(v: f32) -> str {
+    let scaled = std.f32.round(v * 10.0).to_i64()
+    let neg = scaled < 0i64
+    let mag = if neg { 0i64 - scaled } else { scaled }
+    let whole = mag / 10i64
+    let frac = mag % 10i64
+    let prefix = if neg && mag > 0i64 { "-" } else { "" }
+    "$prefix$whole.$frac"
+}
+
+fn fmt_zoom_label(z: f32) -> str {
+    "${fmt_fixed_1(z)}x"
+}
+
+fn fmt_ev_label(ev: i64, step: f32) -> str {
+    let safe_step = if step > 0.0 { step } else { 0.3333 }
+    let val = ev.to_f32() * safe_step
+    let scaled = std.f32.round(val * 10.0).to_i64()
+    if scaled > 0i64 { "+${fmt_fixed_1(val)} EV" }
+    else { "${fmt_fixed_1(val)} EV" }
+}
+
+fn fmt_pct(v: f32) -> str {
+    let p = std.f32.round(clamp_f32(v, 0.0, 1.0) * 100.0).to_i64()
+    "$p%"
+}
+
+fn fmt_signed_ratio_pct(v: f32, max_abs: f32) -> str {
+    let denom = if max_abs > 0.0 { max_abs } else { 1.0 }
+    let p = std.f32.round(clamp_f32(v / denom, -1.0, 1.0) * 100.0).to_i64()
+    if p > 0i64 { "+$p%" } else { "$p%" }
+}
+
+fn build_ctrl_zoom(ratio: f32) -> str {
+    "{\"type\":\"set_zoom\",\"ratio\":${fmt_fixed_2(ratio)}}"
+}
+
+fn build_ctrl_ev(ev: i64) -> str {
+    "{\"type\":\"set_exposure\",\"ev\":$ev}"
+}
+
+fn build_ctrl_torch(enabled: bool) -> str {
+    if enabled { "{\"type\":\"set_torch\",\"enabled\":true}" }
+    else { "{\"type\":\"set_torch\",\"enabled\":false}" }
+}
+
+fn build_ctrl_lock(locked: bool) -> str {
+    if locked { "{\"type\":\"set_lock\",\"locked\":true}" }
+    else { "{\"type\":\"set_lock\",\"locked\":false}" }
+}
+
+fn build_ctrl_mirror(enabled: bool) -> str {
+    if enabled { "{\"type\":\"set_mirror\",\"enabled\":true}" }
+    else { "{\"type\":\"set_mirror\",\"enabled\":false}" }
+}
+
+fn build_ctrl_focus(x: f32, y: f32) -> str {
+    let cx = clamp_f32(x, 0.0, 1.0)
+    let cy = clamp_f32(y, 0.0, 1.0)
+    "{\"type\":\"set_focus\",\"x\":${fmt_fixed_2(cx)},\"y\":${fmt_fixed_2(cy)}}"
+}
+
+fn build_ctrl_focus_reset() -> str {
+    "{\"type\":\"set_focus\",\"reset\":true}"
+}
+
+fn build_ctrl_look(preset: str, intensity: f32, brightness: f32, warmth: f32, vignette: f32) -> str {
+    let p = if valid_look_preset(preset) { preset } else { "natural" }
+    let i = clamp_f32(intensity, 0.0, 1.0)
+    let b = clamp_f32(brightness, -0.25, 0.25)
+    let w = clamp_f32(warmth, -0.30, 0.30)
+    let v = clamp_f32(vignette, 0.0, 0.60)
+    "{\"type\":\"set_look\",\"preset\":\"$p\",\"intensity\":${fmt_fixed_2(i)},\"brightness\":${fmt_fixed_2(b)},\"warmth\":${fmt_fixed_2(w)},\"vignette\":${fmt_fixed_2(v)}}"
+}
+
+fn reset_cam_state(mut s: State) {
+    s.cam_controls = false
+    s.cam_tab = 0
+    s.cam_zoom = 1.0
+    s.cam_min_zoom = 1.0
+    s.cam_max_zoom = 1.0
+    s.cam_ev = 0
+    s.cam_ev_min = 0
+    s.cam_ev_max = 0
+    s.cam_ev_step = 0.3333
+    s.cam_torch_supported = false
+    s.cam_torch = false
+    s.cam_focus_supported = false
+    s.cam_focus_x = -1.0
+    s.cam_focus_y = -1.0
+    s.cam_ae_af_locked = false
+}
+
+fn apply_cam_state(mut s: State, json_text: str) {
+    let bytes = std.bytes.of_str(json_text)
+    let c = std.json.Cursor.new(bytes)
+    try {
+        if c.opt_f64("min_zoom")? is .Some(v) {
+            if v >= 0.25 && v <= 20.0 { s.cam_min_zoom = v.to_f32() }
+        }
+        if c.opt_f64("max_zoom")? is .Some(v) {
+            if v >= 0.25 && v <= 20.0 { s.cam_max_zoom = v.to_f32() }
+        }
+        if s.cam_max_zoom < s.cam_min_zoom { s.cam_max_zoom = s.cam_min_zoom }
+        if c.opt_f64("zoom")? is .Some(v) {
+            s.cam_zoom = clamp_f32(v.to_f32(), s.cam_min_zoom, s.cam_max_zoom)
+        }
+        if c.opt_i64("exposure_min")? is .Some(v) {
+            if v >= -24i64 && v <= 24i64 { s.cam_ev_min = v }
+        }
+        if c.opt_i64("exposure_max")? is .Some(v) {
+            if v >= -24i64 && v <= 24i64 { s.cam_ev_max = v }
+        }
+        if s.cam_ev_max < s.cam_ev_min { s.cam_ev_max = s.cam_ev_min }
+        if c.opt_i64("exposure_ev")? is .Some(v) {
+            s.cam_ev = std.num.clamp(v, s.cam_ev_min, s.cam_ev_max)
+        }
+        if c.opt_f64("exposure_step")? is .Some(v) {
+            if v >= 0.01 && v <= 2.0 { s.cam_ev_step = v.to_f32() }
+        }
+        if c.opt_bool("torch_supported")? is .Some(v) { s.cam_torch_supported = v }
+        if c.opt_bool("torch")? is .Some(v) { s.cam_torch = v && s.cam_torch_supported }
+        if c.opt_bool("focus_supported")? is .Some(v) { s.cam_focus_supported = v }
+        if c.opt_bool("ae_af_locked")? is .Some(v) { s.cam_ae_af_locked = v }
+        if c.opt_bool("mirror_front")? is .Some(v) { s.cam_mirror_front = v }
+        if c.opt_field("look")? is .Some(lc) {
+            if lc.opt_str("preset")? is .Some(p) {
+                if valid_look_preset(p) { s.cam_look_preset = p.clone() }
+            }
+            if lc.opt_f64("intensity")? is .Some(v) { s.cam_look_intensity = clamp_f32(v.to_f32(), 0.0, 1.0) }
+            if lc.opt_f64("brightness")? is .Some(v) { s.cam_look_brightness = clamp_f32(v.to_f32(), -0.25, 0.25) }
+            if lc.opt_f64("warmth")? is .Some(v) { s.cam_look_warmth = clamp_f32(v.to_f32(), -0.30, 0.30) }
+            if lc.opt_f64("vignette")? is .Some(v) { s.cam_look_vignette = clamp_f32(v.to_f32(), 0.0, 0.60) }
+        }
+        s.cam_controls = true
+    } catch {
+        std.json.Bad { .. } => {}
+    }
+}
+
+fn send_ctrl(mut child: Option<std.sys.IoChild>, json_line: str) needs { std.sys.Process } {
+    let old = std.mem.replace(mut child, .None)
+    if move old is .Some(c) {
+        let payload = std.bytes.of_str("$json_line\n")
+        try {
+            c.write_all(payload)?
+        } catch {
+            std.sys.IoError { .. } => {}
+        }
+        put(mut child, move c)
+    }
 }
 
 fn saved_endpoint(s: State) -> str {
@@ -522,6 +724,7 @@ fn start(mut s: State, mode: Mode, mut cmds: ui.Cmds<Msg>, mut child: Option<std
     s.last_frame_seq = ""
     s.metering = false
     s.level = 0
+    reset_cam_state(mut s)
     if mode != .Preview && s.monitor == .Listen { s.monitor = .Meter }
     let endpoint = saved_endpoint(s)
     if s.vcam && mode != .Test { s.vcam_dev = detect_vcam() }
@@ -570,6 +773,14 @@ fn receive(mut s: State, text: str) {
         if parts.len() < 2 { continue }
         if name == "link" {
             s.link_stats = line[5..line.len()].clone()
+            continue
+        }
+        if name == "cam_state" {
+            apply_cam_state(mut s, line[10..line.len()])
+            continue
+        }
+        if name == "warn" {
+            s.notice = line[5..line.len()].clone()
             continue
         }
         if name == "source" {
@@ -643,6 +854,7 @@ fn tick(mut s: State, mut cmds: ui.Cmds<Msg>, mut child: Option<std.sys.IoChild>
         s.metering = false
         s.source = ""
         s.last_frame_seq = ""
+        reset_cam_state(mut s)
         if s.next != .Preview && s.monitor == .Listen { s.monitor = .Meter }
         s.stopping = false
         let next = s.next
@@ -972,6 +1184,133 @@ fn update(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>, mut child: Option
                 }
             }
         }
+        .CamTab(idx) => {
+            if idx <= 2u64 { s.cam_tab = idx }
+        }
+        .CamZoom(ratio) => {
+            if live_controls_ready(s) && s.cam_max_zoom > s.cam_min_zoom {
+                let clamped = clamp_f32(ratio, s.cam_min_zoom, s.cam_max_zoom)
+                s.cam_zoom = clamped
+                send_ctrl(mut child, build_ctrl_zoom(clamped))
+            }
+        }
+        .CamEv(raw) => {
+            if live_controls_ready(s) && s.cam_ev_max > s.cam_ev_min {
+                let ev = std.num.clamp(std.f32.round(raw).to_i64(), s.cam_ev_min, s.cam_ev_max)
+                s.cam_ev = ev
+                send_ctrl(mut child, build_ctrl_ev(ev))
+            }
+        }
+        .CamTorch(enabled) => {
+            if live_controls_ready(s) && s.cam_torch_supported {
+                s.cam_torch = enabled
+                send_ctrl(mut child, build_ctrl_torch(enabled))
+            }
+        }
+        .CamLock(locked) => {
+            if live_controls_ready(s) {
+                s.cam_ae_af_locked = locked
+                send_ctrl(mut child, build_ctrl_lock(locked))
+            }
+        }
+        .CamMirror(enabled) => {
+            if live_controls_ready(s) {
+                s.cam_mirror_front = enabled
+                send_ctrl(mut child, build_ctrl_mirror(enabled))
+            }
+        }
+        .CamFocus(nx, ny) => {
+            if live_controls_ready(s) && s.cam_focus_supported {
+                let cx = clamp_f32(nx, 0.0, 1.0)
+                let cy = clamp_f32(ny, 0.0, 1.0)
+                s.cam_focus_x = cx
+                s.cam_focus_y = cy
+                send_ctrl(mut child, build_ctrl_focus(cx, cy))
+            }
+        }
+        .CamFocusReset => {
+            if live_controls_ready(s) {
+                s.cam_focus_x = -1.0
+                s.cam_focus_y = -1.0
+                send_ctrl(mut child, build_ctrl_focus_reset())
+            }
+        }
+        .CamReset => {
+            if live_controls_ready(s) {
+                let z = clamp_f32(1.0, s.cam_min_zoom, s.cam_max_zoom)
+                let ev = std.num.clamp(0i64, s.cam_ev_min, s.cam_ev_max)
+                s.cam_zoom = z
+                s.cam_ev = ev
+                s.cam_ae_af_locked = false
+                s.cam_focus_x = -1.0
+                s.cam_focus_y = -1.0
+                send_ctrl(mut child, build_ctrl_zoom(z))
+                send_ctrl(mut child, build_ctrl_ev(ev))
+                send_ctrl(mut child, build_ctrl_lock(false))
+                send_ctrl(mut child, build_ctrl_focus_reset())
+            }
+        }
+        .CamLookPreset(preset) => {
+            if live_controls_ready(s) && valid_look_preset(preset) {
+                s.cam_look_preset = preset.clone()
+                send_ctrl(mut child, build_ctrl_look(
+                    s.cam_look_preset, s.cam_look_intensity,
+                    s.cam_look_brightness, s.cam_look_warmth, s.cam_look_vignette,
+                ))
+            }
+        }
+        .CamLookIntensity(val) => {
+            if live_controls_ready(s) {
+                let clamped = clamp_f32(val, 0.0, 1.0)
+                s.cam_look_intensity = clamped
+                send_ctrl(mut child, build_ctrl_look(
+                    s.cam_look_preset, s.cam_look_intensity,
+                    s.cam_look_brightness, s.cam_look_warmth, s.cam_look_vignette,
+                ))
+            }
+        }
+        .CamLookWarmth(val) => {
+            if live_controls_ready(s) {
+                let clamped = clamp_f32(val, -0.30, 0.30)
+                s.cam_look_warmth = clamped
+                send_ctrl(mut child, build_ctrl_look(
+                    s.cam_look_preset, s.cam_look_intensity,
+                    s.cam_look_brightness, s.cam_look_warmth, s.cam_look_vignette,
+                ))
+            }
+        }
+        .CamLookBrightness(val) => {
+            if live_controls_ready(s) {
+                let clamped = clamp_f32(val, -0.25, 0.25)
+                s.cam_look_brightness = clamped
+                send_ctrl(mut child, build_ctrl_look(
+                    s.cam_look_preset, s.cam_look_intensity,
+                    s.cam_look_brightness, s.cam_look_warmth, s.cam_look_vignette,
+                ))
+            }
+        }
+        .CamLookVignette(val) => {
+            if live_controls_ready(s) {
+                let clamped = clamp_f32(val, 0.0, 0.60)
+                s.cam_look_vignette = clamped
+                send_ctrl(mut child, build_ctrl_look(
+                    s.cam_look_preset, s.cam_look_intensity,
+                    s.cam_look_brightness, s.cam_look_warmth, s.cam_look_vignette,
+                ))
+            }
+        }
+        .CamLookReset => {
+            if live_controls_ready(s) {
+                s.cam_look_intensity = 0.75
+                s.cam_look_brightness = 0.0
+                s.cam_look_warmth = 0.0
+                s.cam_look_vignette = 0.0
+                send_ctrl(mut child, build_ctrl_look(
+                    s.cam_look_preset, s.cam_look_intensity,
+                    s.cam_look_brightness, s.cam_look_warmth, s.cam_look_vignette,
+                ))
+            }
+        }
         .Start(mode) => {
             if s.sheet { return }
             if s.stopping { return }
@@ -1147,4 +1486,60 @@ test "extract_error_line returns single safe error line or fallback" {
     assert extract_error_line("qr /tmp/x\nerror Phone unreachable.\n", "fallback") == "Phone unreachable."
     assert extract_error_line("error 123456\n", "fallback") == "fallback"
     assert extract_error_line("no error here", "fallback") == "fallback"
+}
+
+test "camera control formatting and JSON builders" {
+    assert fmt_fixed_2(0.0) == "0.00"
+    assert fmt_fixed_2(-0.0) == "0.00"
+    assert fmt_fixed_2(-0.25) == "-0.25"
+    assert fmt_fixed_2(1.05) == "1.05"
+    assert fmt_fixed_2(10.0) == "10.00"
+    assert fmt_zoom_label(0.5) == "0.5x"
+    assert fmt_zoom_label(2.5) == "2.5x"
+    assert fmt_ev_label(0i64, 0.3333) == "0.0 EV"
+    assert fmt_ev_label(3i64, 0.3333) == "+1.0 EV"
+    assert fmt_ev_label(-4i64, 0.25) == "-1.0 EV"
+    assert fmt_pct(0.75) == "75%"
+    assert fmt_signed_ratio_pct(0.15, 0.30) == "+50%"
+    assert fmt_signed_ratio_pct(-0.25, 0.25) == "-100%"
+    assert fmt_signed_ratio_pct(0.0, 0.30) == "0%"
+
+    assert build_ctrl_zoom(2.5) == "{\"type\":\"set_zoom\",\"ratio\":2.50}"
+    assert build_ctrl_ev(-3i64) == "{\"type\":\"set_exposure\",\"ev\":-3}"
+    assert build_ctrl_torch(true) == "{\"type\":\"set_torch\",\"enabled\":true}"
+    assert build_ctrl_lock(false) == "{\"type\":\"set_lock\",\"locked\":false}"
+    assert build_ctrl_mirror(true) == "{\"type\":\"set_mirror\",\"enabled\":true}"
+    assert build_ctrl_focus(1.5, -0.2) == "{\"type\":\"set_focus\",\"x\":1.00,\"y\":0.00}"
+    assert build_ctrl_focus_reset() == "{\"type\":\"set_focus\",\"reset\":true}"
+    assert build_ctrl_look("cinema", 0.8, -0.1, 0.2, 0.3) == "{\"type\":\"set_look\",\"preset\":\"cinema\",\"intensity\":0.80,\"brightness\":-0.10,\"warmth\":0.20,\"vignette\":0.30}"
+    assert build_ctrl_look("bogus", 5.0, -5.0, 5.0, 5.0) == "{\"type\":\"set_look\",\"preset\":\"natural\",\"intensity\":1.00,\"brightness\":-0.25,\"warmth\":0.30,\"vignette\":0.60}"
+}
+
+test "apply_cam_state parses nested look and clamps bounds safely" {
+    let s = State { link: .Ready, mode: .Preview }
+    let payload = "{\"source\":\"caps\",\"min_zoom\":0.5,\"max_zoom\":10.0,\"zoom\":25.0,\"exposure_min\":-20,\"exposure_max\":20,\"exposure_ev\":-99,\"exposure_step\":0.1,\"torch_supported\":true,\"torch\":true,\"focus_supported\":true,\"ae_af_locked\":true,\"mirror_front\":false,\"look\":{\"preset\":\"warm\",\"intensity\":0.9,\"brightness\":-0.05,\"warmth\":0.15,\"vignette\":0.2}}"
+    receive(mut s, "cam_state $payload\n")
+    assert s.cam_controls
+    assert live_controls_ready(s)
+    assert s.cam_min_zoom == 0.5 && s.cam_max_zoom == 10.0 && s.cam_zoom == 10.0
+    assert s.cam_ev_min == -20i64 && s.cam_ev_max == 20i64 && s.cam_ev == -20i64
+    assert s.cam_torch_supported && s.cam_torch
+    assert s.cam_focus_supported && s.cam_ae_af_locked && !s.cam_mirror_front
+    assert s.cam_look_preset == "warm"
+    assert std.f32.abs(s.cam_look_intensity - 0.9) < 0.001
+    assert std.f32.abs(s.cam_look_brightness + 0.05) < 0.001
+    assert std.f32.abs(s.cam_look_warmth - 0.15) < 0.001
+    assert std.f32.abs(s.cam_look_vignette - 0.2) < 0.001
+
+    // Warnings must not mark the session as failed.
+    receive(mut s, "warn Ignored camera control\n")
+    assert !s.failed && s.notice == "Ignored camera control"
+
+    // Disabling torch_supported forces torch off.
+    apply_cam_state(mut s, "{\"torch_supported\":false,\"torch\":true}")
+    assert !s.cam_torch_supported && !s.cam_torch
+
+    // Reset clears transient camera state.
+    reset_cam_state(mut s)
+    assert !s.cam_controls && !live_controls_ready(s) && s.cam_tab == 0u64
 }

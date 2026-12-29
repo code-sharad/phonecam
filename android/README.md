@@ -1,6 +1,6 @@
 # PhoneCam Companion (Android)
 
-Standalone Kotlin app (`com.phonecam.companion`) targeting **Android 12+ (`minSdk 31`, `compileSdk 35`, `arm64-v8a`)**. Uses Camera2, EGL/GLES2 real-time Studio Looks, `MediaCodec` (HEVC/H.264 + AAC), mTLS TCP on port `42100`, offline ZXing QR pairing, `NsdManager` (`_phonecam._tcp`), and optional WebRTC (`io.getstream:stream-webrtc-android`). No Play Services required.
+Standalone Kotlin app (`com.phonecam.companion`) targeting **Android 12+ (`minSdk 31`, `compileSdk 35`, `arm64-v8a`)**. Uses Camera2, EGL/GLES2 real-time Studio Looks, `MediaCodec` (HEVC/H.264 + AAC), mTLS TCP on port `42100`, 6-digit PIN pairing, `NsdManager` (`_phonecam._tcp`), and optional WebRTC (`io.getstream:stream-webrtc-android`). No Play Services required.
 
 ## Prerequisites
 

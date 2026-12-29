@@ -400,7 +400,7 @@ def test_mic(mic, transport="usb", endpoint=""):
             report(f"tested Peak: {peak[1]} dBFS")
 
 
-def _try_open_usb_companion(mode, mic, view, monitor, remote_port=42100, timeout=1.5):
+def _try_open_usb_companion(mode, mic, view, monitor, remote_port=42100, timeout=1.5, device_id=None):
     """Open an adb-forwarded mTLS Companion TCP socket on the USB phone if ready.
 
     Returns (local_port, (ssock, record, hello)) or None so USB falls back cleanly
@@ -424,7 +424,8 @@ def _try_open_usb_companion(mode, mic, view, monitor, remote_port=42100, timeout
     import companion
     try:
         store = companion.PairedStore()
-        if store.primary() is None:
+        target = store.get(device_id) if device_id is not None else store.primary()
+        if target is None:
             return None
     except companion.CompanionError:
         return None
@@ -446,7 +447,8 @@ def _try_open_usb_companion(mode, mic, view, monitor, remote_port=42100, timeout
 
     try:
         preconnected = companion.connect_paired(
-            None, store, "127.0.0.1", local_port, timeout=timeout, persist_ip=False,
+            None, store, "127.0.0.1", local_port,
+            device_id=target["device_id"], timeout=timeout, persist_ip=False,
         )
     except companion.CompanionError:
         _remove_usb_forward(local_port)
@@ -525,14 +527,25 @@ if __name__ == "__main__":
             sys.exit(1)
         args = sys.argv[1:]
         vcam_req = ""
+        device_id = None
         cleaned_args = []
-        for arg in args:
+        i = 0
+        while i < len(args):
+            arg = args[i]
             if arg == "--vcam":
                 vcam_req = "auto"
             elif arg.startswith("--vcam="):
                 vcam_req = arg[len("--vcam="):]
+            elif arg == "--device-id":
+                if i + 1 >= len(args):
+                    raise CaptureError("Missing value for --device-id.")
+                device_id = args[i + 1]
+                i += 1
+            elif arg.startswith("--device-id="):
+                device_id = arg[len("--device-id="):]
             else:
                 cleaned_args.append(arg)
+            i += 1
         args = cleaned_args
         transport, endpoint = "usb", ""
         if len(args) == 8:
@@ -561,16 +574,17 @@ if __name__ == "__main__":
         with tempfile.TemporaryDirectory(prefix="phonecam-", dir="/dev/shm") as session:
             usb_comp = None
             if transport == "usb":
-                usb_comp = _try_open_usb_companion(mode, mic, view, monitor)
+                usb_comp = _try_open_usb_companion(mode, mic, view, monitor, device_id=device_id)
             if usb_comp is not None:
                 import companion
                 local_port, preconnected = usb_comp
                 os.environ["PHONECAM_SESSION"] = session
                 report("source " + session)
                 try:
-                    companion.run_session(
+                    res = companion.run_session(
                         mode, lens, rotation, mic, quality, bitrate, view, monitor,
                         session_dir=session,
+                        device_id=device_id,
                         on_report=report,
                         watch_stdin=True,
                         transport_override="tcp",
@@ -578,6 +592,9 @@ if __name__ == "__main__":
                         persist_ip=False,
                         v4l2_device=v4l2_device,
                     )
+                    if mode == "preview" and not res.get("stopped", True):
+                        reason = res.get("stop_reason") or "stream_error"
+                        raise CaptureError(f"Preview ended unexpectedly ({reason}).")
                 except companion.CompanionError as exc:
                     raise CaptureError(str(exc)) from exc
                 finally:
@@ -591,12 +608,16 @@ if __name__ == "__main__":
                 os.environ["PHONECAM_SESSION"] = session
                 report("source " + session)
                 try:
-                    companion.run_session(
+                    res = companion.run_session(
                         mode, lens, rotation, mic, quality, bitrate, view, monitor,
                         endpoint=endpoint, session_dir=session,
+                        device_id=device_id,
                         on_report=report, watch_stdin=True,
                         v4l2_device=v4l2_device,
                     )
+                    if mode == "preview" and not res.get("stopped", True):
+                        reason = res.get("stop_reason") or "stream_error"
+                        raise CaptureError(f"Preview ended unexpectedly ({reason}).")
                 except companion.CompanionError as exc:
                     raise CaptureError(str(exc)) from exc
             else:

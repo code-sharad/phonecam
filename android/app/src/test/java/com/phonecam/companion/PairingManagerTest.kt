@@ -2,70 +2,17 @@ package com.phonecam.companion
 
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
-import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
+import java.util.Locale
 
 class PairingManagerTest {
-    private val validFp = "a".repeat(64)
-    private val otherFp = "b".repeat(64)
-    private val validToken = "0123456789abcdef0123456789abcdef"
-
     @Test
-    fun parseValidQrPayload() {
-        val json = """{"v":1,"kind":"phonecam-pair","laptop_fp":"$validFp","token":"$validToken","name":"ThinkPad"}"""
-        val parsed = PairingManager.parseQrPayload(json)
-        assertNotNull(parsed)
-        assertEquals(validFp, parsed!!.laptopFp)
-        assertEquals(validToken, parsed.token)
-        assertEquals("ThinkPad", parsed.name)
-    }
-
-    @Test
-    fun rejectsInvalidQrPayloads() {
-        assertNull(PairingManager.parseQrPayload("not-json"))
-        assertNull(
-            PairingManager.parseQrPayload(
-                """{"v":2,"kind":"phonecam-pair","laptop_fp":"$validFp","token":"$validToken","name":"X"}""",
-            ),
-        )
-        assertNull(
-            PairingManager.parseQrPayload(
-                """{"v":1,"kind":"other","laptop_fp":"$validFp","token":"$validToken","name":"X"}""",
-            ),
-        )
-        assertNull(
-            PairingManager.parseQrPayload(
-                """{"v":1,"kind":"phonecam-pair","laptop_fp":"${"A".repeat(64)}","token":"$validToken","name":"X"}""",
-            ),
-        )
-        assertNull(
-            PairingManager.parseQrPayload(
-                """{"v":1,"kind":"phonecam-pair","laptop_fp":"$validFp","token":"short","name":"X"}""",
-            ),
-        )
-    }
-
-    @Test
-    fun qrPairingIsSingleUseAndPinVerified() {
-        var now = 1_000L
-        val pm = PairingManager(clockMs = { now })
-        val payload = PairingManager.QrPairPayload(validFp, validToken, "WorkLaptop")
-        pm.startQrPairing(payload)
-
-        assertTrue(pm.isActive())
-        assertEquals(PairingManager.VerifyResult.Mismatch(2), pm.verifyQr(otherFp, validToken))
-        assertEquals(PairingManager.VerifyResult.Ok("WorkLaptop"), pm.verifyQr(validFp, validToken))
-        assertFalse(pm.isActive())
-        assertEquals(PairingManager.VerifyResult.NotActive, pm.verifyQr(validFp, validToken))
-    }
-
-    @Test
-    fun qrPairingExpiresAfter60Seconds() {
+    fun codePairingExpiresAfter60Seconds() {
         var now = 10_000L
         val pm = PairingManager(clockMs = { now })
-        pm.startQrPairing(PairingManager.QrPairPayload(validFp, validToken, "Laptop"))
+        val (code, _) = pm.startCodePairing()
 
         now += 59_999L
         assertTrue(pm.isActive())
@@ -73,7 +20,7 @@ class PairingManagerTest {
 
         now += 1L
         assertFalse(pm.isActive())
-        assertEquals(PairingManager.VerifyResult.NotActive, pm.verifyQr(validFp, validToken))
+        assertEquals(PairingManager.VerifyResult.NotActive, pm.verifyCode(code))
     }
 
     @Test
@@ -101,5 +48,19 @@ class PairingManagerTest {
         assertFalse(pm.isActive())
         assertNull(pm.currentCodeForDisplay())
         assertEquals(PairingManager.VerifyResult.NotActive, pm.verifyCode(code))
+    }
+
+    @Test
+    fun codePairingUsesAsciiDigitsUnderArabicLocale() {
+        val prev = Locale.getDefault()
+        try {
+            Locale.setDefault(Locale.forLanguageTag("ar-EG"))
+            val pm = PairingManager()
+            val (code, _) = pm.startCodePairing()
+            assertTrue("Expected ASCII 6-digit code, got: $code", Regex("^[0-9]{6}$").matches(code))
+            assertEquals(PairingManager.VerifyResult.Ok(null), pm.verifyCode(code))
+        } finally {
+            Locale.setDefault(prev)
+        }
     }
 }

@@ -58,7 +58,6 @@ class MainActivity : AppCompatActivity() {
     private enum class PendingAction {
         NONE,
         START_SERVER,
-        PAIR_QR,
         PAIR_CODE,
     }
 
@@ -173,7 +172,6 @@ class MainActivity : AppCompatActivity() {
     private lateinit var addressesEmptyText: TextView
     private lateinit var addressesListContainer: LinearLayout
     private lateinit var fingerprintText: TextView
-    private lateinit var btnPairQr: Button
     private lateinit var btnPairCode: Button
     private lateinit var pairingActiveBox: View
     private lateinit var pairingCodeText: TextView
@@ -193,7 +191,6 @@ class MainActivity : AppCompatActivity() {
     private var bound = false
     private var activityActive = false
     private var pendingAction = PendingAction.NONE
-    private var pendingQrPayload: PairingManager.QrPairPayload? = null
     private var pendingStartCode = false
 
     private var activeTab = NavTab.STUDIO
@@ -279,21 +276,9 @@ class MainActivity : AppCompatActivity() {
         }
         when (action) {
             PendingAction.START_SERVER -> startCompanionServer()
-            PendingAction.PAIR_QR -> launchQrScanner()
             PendingAction.PAIR_CODE -> requestCodePairing()
             PendingAction.NONE -> Unit
         }
-    }
-
-    private val qrLauncher = registerForActivityResult(
-        ActivityResultContracts.StartActivityForResult(),
-    ) { result ->
-        if (result.resultCode != RESULT_OK) return@registerForActivityResult
-        val raw = result.data?.getStringExtra(QrScanActivity.EXTRA_QR_PAYLOAD) ?: return@registerForActivityResult
-        val parsed = PairingManager.parseQrPayload(raw) ?: return@registerForActivityResult
-        pendingQrPayload = parsed
-        startCompanionServer()
-        service?.let { flushPendingServiceActions(it) }
     }
 
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -490,7 +475,6 @@ class MainActivity : AppCompatActivity() {
         addressesEmptyText = findViewById(R.id.addressesEmptyText)
         addressesListContainer = findViewById(R.id.addressesListContainer)
         fingerprintText = findViewById(R.id.fingerprintText)
-        btnPairQr = findViewById(R.id.btnPairQr)
         btnPairCode = findViewById(R.id.btnPairCode)
         pairingActiveBox = findViewById(R.id.pairingActiveBox)
         pairingCodeText = findViewById(R.id.pairingCodeText)
@@ -963,8 +947,12 @@ class MainActivity : AppCompatActivity() {
             view.performHapticFeedback(HapticFeedbackConstants.VIRTUAL_KEY)
             if (CompanionService.currentState.running) {
                 releaseCompareBypass()
-                service?.stopServer()
-                stopService(Intent(this, CompanionService::class.java))
+                val svc = service
+                if (svc != null) {
+                    svc.stopServerAsync(stopSelfAfter = true)
+                } else {
+                    stopService(Intent(this, CompanionService::class.java))
+                }
             } else {
                 ensurePermissionsAndRun(PendingAction.START_SERVER) {
                     startCompanionServer()
@@ -991,13 +979,6 @@ class MainActivity : AppCompatActivity() {
             }
         }
 
-        btnPairQr.setOnClickListener {
-            it.performHapticFeedback(HapticFeedbackConstants.VIRTUAL_KEY)
-            ensurePermissionsAndRun(PendingAction.PAIR_QR) {
-                launchQrScanner()
-            }
-        }
-
         btnPairCode.setOnClickListener {
             it.performHapticFeedback(HapticFeedbackConstants.VIRTUAL_KEY)
             ensurePermissionsAndRun(PendingAction.PAIR_CODE) {
@@ -1007,7 +988,6 @@ class MainActivity : AppCompatActivity() {
 
         btnCancelPairing.setOnClickListener {
             it.performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK)
-            pendingQrPayload = null
             pendingStartCode = false
             service?.cancelPairing()
         }
@@ -1137,11 +1117,6 @@ class MainActivity : AppCompatActivity() {
         ContextCompat.startForegroundService(this, intent)
     }
 
-    private fun launchQrScanner() {
-        startCompanionServer()
-        qrLauncher.launch(Intent(this, QrScanActivity::class.java))
-    }
-
     private fun requestCodePairing() {
         pendingStartCode = true
         startCompanionServer()
@@ -1149,14 +1124,15 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun flushPendingServiceActions(svc: CompanionService) {
-        val qr = pendingQrPayload
-        if (qr != null) {
-            pendingQrPayload = null
-            svc.startQrPairing(qr)
-        }
         if (pendingStartCode) {
             pendingStartCode = false
-            svc.startCodePairing()
+            if (svc.startCodePairing() == null) {
+                Toast.makeText(
+                    this,
+                    CompanionService.currentState.lastError ?: getString(R.string.status_stopped),
+                    Toast.LENGTH_LONG,
+                ).show()
+            }
         }
     }
 
@@ -1292,15 +1268,6 @@ class MainActivity : AppCompatActivity() {
                 pairingCodeText.visibility = View.VISIBLE
                 pairingCodeText.text = state.pairingCode ?: ""
                 pairingStatusText.text = getString(R.string.pair_code_waiting, state.pairingSecondsLeft)
-            }
-            PairingManager.Mode.QR -> {
-                pairingActiveBox.visibility = View.VISIBLE
-                pairingCodeText.visibility = View.GONE
-                pairingStatusText.text = getString(
-                    R.string.pair_qr_waiting,
-                    state.pairingTargetName ?: "Laptop",
-                    state.pairingSecondsLeft,
-                )
             }
             PairingManager.Mode.NONE -> {
                 pairingActiveBox.visibility = View.GONE

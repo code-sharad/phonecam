@@ -32,11 +32,13 @@ import java.net.InetSocketAddress
 import java.net.SocketTimeoutException
 import java.security.cert.X509Certificate
 import java.util.ArrayDeque
+import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.CopyOnWriteArraySet
 import java.util.concurrent.Executors
 import java.util.concurrent.ScheduledExecutorService
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicLong
 import java.util.concurrent.atomic.AtomicReference
 import java.util.concurrent.locks.ReentrantLock
@@ -119,15 +121,20 @@ class CompanionService : Service() {
     ) {
         private val lock = ReentrantLock()
         private val notEmpty = lock.newCondition()
+        private val drained = lock.newCondition()
         private val ctrlQueue = ArrayDeque<QueuedFrame>()
         private val audioQueue = ArrayDeque<QueuedFrame>()
         private val videoQueue = ArrayDeque<QueuedFrame>()
         private val droppedFramesCounter = AtomicLong(0L)
+        private val droppedAudioFramesCounter = AtomicLong(0L)
         private val maxQueueAgeWindowMs = AtomicLong(0L)
         private val maxWriteDurationWindowMs = AtomicLong(0L)
 
         @Volatile
         private var closed = false
+
+        @Volatile
+        private var writing = false
 
         @Volatile
         private var maxVideoFrames = PREVIEW_MAX_VIDEO_FRAMES
@@ -140,18 +147,34 @@ class CompanionService : Service() {
 
         private var droppingUntilKeyframe = false
 
-        private val thread = Thread(::runLoop, "phonecam-writer").apply {
-            isDaemon = true
-            start()
-        }
+        private var thread: Thread? = null
 
         val droppedFrames: Long
             get() = droppedFramesCounter.get()
+
+        val droppedAudioFrames: Long
+            get() = droppedAudioFramesCounter.get()
+
+        fun start() {
+            lock.withLock {
+                if (closed || thread != null) return
+                thread = Thread(::runLoop, "phonecam-writer").apply {
+                    isDaemon = true
+                    start()
+                }
+            }
+        }
 
         fun consumeCongestionSample(): Pair<Long, Long> {
             val age = maxQueueAgeWindowMs.getAndSet(0L)
             val writeMs = maxWriteDurationWindowMs.getAndSet(0L)
             return age to writeMs
+        }
+
+        fun setVideoCodec(codec: String) {
+            lock.withLock {
+                videoCodec = if (codec == "hevc") "hevc" else "h264"
+            }
         }
 
         fun configureStream(mode: String, codec: String = "h264") {
@@ -161,6 +184,7 @@ class CompanionService : Service() {
                 audioQueue.clear()
                 droppingUntilKeyframe = false
                 droppedFramesCounter.set(0L)
+                droppedAudioFramesCounter.set(0L)
                 if (mode == "record") {
                     maxVideoFrames = RECORD_MAX_VIDEO_FRAMES
                     maxVideoAgeMs = RECORD_MAX_VIDEO_AGE_MS
@@ -168,6 +192,28 @@ class CompanionService : Service() {
                     maxVideoFrames = PREVIEW_MAX_VIDEO_FRAMES
                     maxVideoAgeMs = PREVIEW_MAX_VIDEO_AGE_MS
                 }
+            }
+        }
+
+        /**
+         * Waits for queued media frames and any in-flight write to flush onto the TLS stream
+         * so a subsequent `stopped` control message is ordered strictly behind final media.
+         */
+        fun drainMediaQueues(timeoutMs: Long = 2_500L): Boolean {
+            val deadlineNanos = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(timeoutMs.coerceIn(100L, 10_000L))
+            lock.withLock {
+                if (thread == null) return true
+                while (!closed && (audioQueue.isNotEmpty() || videoQueue.isNotEmpty() || writing)) {
+                    val remaining = deadlineNanos - System.nanoTime()
+                    if (remaining <= 0L) return false
+                    try {
+                        drained.awaitNanos(remaining)
+                    } catch (_: InterruptedException) {
+                        Thread.currentThread().interrupt()
+                        return false
+                    }
+                }
+                return !closed
             }
         }
 
@@ -211,6 +257,7 @@ class CompanionService : Service() {
                 if (closed) return
                 if (audioQueue.size >= MAX_AUDIO_FRAMES) {
                     audioQueue.pollFirst()
+                    droppedAudioFramesCounter.incrementAndGet()
                 }
                 audioQueue.addLast(QueuedFrame(Protocol.MSG_AUDIO, ptsUs, payload, nowMs))
                 notEmpty.signal()
@@ -263,21 +310,28 @@ class CompanionService : Service() {
         }
 
         fun close() {
+            val toInterrupt: Thread?
             lock.withLock {
                 if (closed) return
                 closed = true
                 ctrlQueue.clear()
                 audioQueue.clear()
                 videoQueue.clear()
+                toInterrupt = thread
                 notEmpty.signalAll()
+                drained.signalAll()
             }
-            thread.interrupt()
+            toInterrupt?.interrupt()
         }
 
         private fun runLoop() {
             try {
                 while (true) {
                     val next = lock.withLock {
+                        writing = false
+                        if (audioQueue.isEmpty() && videoQueue.isEmpty()) {
+                            drained.signalAll()
+                        }
                         while (!closed && ctrlQueue.isEmpty() && audioQueue.isEmpty() && videoQueue.isEmpty()) {
                             try {
                                 notEmpty.await()
@@ -286,7 +340,9 @@ class CompanionService : Service() {
                             }
                         }
                         if (closed) return@withLock null
-                        ctrlQueue.pollFirst() ?: audioQueue.pollFirst() ?: videoQueue.pollFirst()
+                        val picked = ctrlQueue.pollFirst() ?: audioQueue.pollFirst() ?: videoQueue.pollFirst()
+                        if (picked != null) writing = true
+                        picked
                     } ?: return
 
                     val startedWriteMs = SystemClock.elapsedRealtime()
@@ -309,6 +365,11 @@ class CompanionService : Service() {
                 if (!closed) {
                     closed = true
                     onFatalIoError()
+                }
+            } finally {
+                lock.withLock {
+                    writing = false
+                    drained.signalAll()
                 }
             }
         }
@@ -377,6 +438,9 @@ class CompanionService : Service() {
         @Volatile
         var rttMs: Int = -1
 
+        @Volatile
+        var sessionId: Long = 0L
+
         private val fpsLock = Any()
         private val videoFrameTimestampsMs = ArrayDeque<Long>()
 
@@ -435,7 +499,7 @@ class CompanionService : Service() {
                         .put("type", "stats")
                         .put("transport", "webrtc")
                         .put("fps", currentActualFps())
-                        .put("dropped", 0L)
+                    if (sessionId > 0L) obj.put("session_id", sessionId)
                     if (batteryPct >= 0) obj.put("battery", batteryPct)
                     if (batteryTempC > 0f) obj.put("temp_c", batteryTempC.toDouble())
                     if (rttMs >= 0) obj.put("rtt_ms", rttMs)
@@ -448,6 +512,8 @@ class CompanionService : Service() {
                 .put("transport", "tcp")
                 .put("fps", currentActualFps())
                 .put("dropped", asyncWriter.droppedFrames)
+                .put("dropped_audio", asyncWriter.droppedAudioFrames)
+            if (sessionId > 0L) obj.put("session_id", sessionId)
             if (batteryPct >= 0) obj.put("battery", batteryPct)
             if (batteryTempC > 0f) obj.put("temp_c", batteryTempC.toDouble())
             if (rttMs >= 0) obj.put("rtt_ms", rttMs)
@@ -508,8 +574,16 @@ class CompanionService : Service() {
 
     private val binder = LocalBinder()
     private val mainHandler = Handler(Looper.getMainLooper())
+    private val serviceExec = Executors.newSingleThreadExecutor { r ->
+        Thread(r, "phonecam-lifecycle").apply { isDaemon = true }
+    }
     private val running = AtomicBoolean(false)
+    private val stopping = AtomicBoolean(false)
     private val activeSession = AtomicReference<ClientSession?>(null)
+    private val sessionIdSeq = AtomicLong(0L)
+    private val sessionGeneration = AtomicLong(0L)
+    private val pendingHandshakes = AtomicInteger(0)
+    private val pendingSockets = ConcurrentHashMap.newKeySet<SSLSocket>()
     private val nsdRegistered = AtomicBoolean(false)
 
     private lateinit var identityStore: IdentityStore
@@ -523,6 +597,9 @@ class CompanionService : Service() {
     private var listeningPort: Int = Protocol.DEFAULT_PORT
     private var lastError: String? = null
     private var lastNotifiedStatus: String? = null
+    @Volatile
+    private var cachedAddresses: List<NetworkUtils.LocalAddress> = emptyList()
+    private var lastAddressRefreshMs: Long = 0L
 
     // Pending local preview surface (survives stream restarts & attaches automatically on start)
     private val previewLock = Any()
@@ -632,13 +709,18 @@ class CompanionService : Service() {
             if (!running.get()) return
             val nowMs = SystemClock.elapsedRealtime()
             val session = activeSession.get()
-            if (session != null && session.isStreaming) {
+            val isStreaming = session != null && session.isStreaming
+            if (isStreaming) {
                 session.stepAdaptiveBitrate(nowMs)
                 session.maybeSendStats(nowMs, batteryPct, batteryTempC)
             }
             updateBatterySnapshot()
+            if (nowMs - lastAddressRefreshMs >= ADDRESS_REFRESH_INTERVAL_MS || cachedAddresses.isEmpty()) {
+                refreshLocalAddresses()
+            }
             publishState()
-            mainHandler.postDelayed(this, 500L)
+            val delayMs = if (isStreaming) STREAM_TELEMETRY_MS else IDLE_TELEMETRY_MS
+            mainHandler.postDelayed(this, delayMs)
         }
     }
 
@@ -673,21 +755,17 @@ class CompanionService : Service() {
 
     override fun onDestroy() {
         stopServer()
+        serviceExec.shutdownNow()
         super.onDestroy()
     }
 
-    fun startQrPairing(payload: PairingManager.QrPairPayload) {
+    fun startCodePairing(): String? {
         if (!running.get()) {
             startServer(listeningPort)
         }
-        pairingManager.startQrPairing(payload)
-        schedulePairingTicker()
-        publishState()
-    }
-
-    fun startCodePairing(): String {
         if (!running.get()) {
-            startServer(listeningPort)
+            publishState()
+            return null
         }
         val (code, _) = pairingManager.startCodePairing()
         schedulePairingTicker()
@@ -812,11 +890,28 @@ class CompanionService : Service() {
         activeSession.get()?.streamer?.requestKeyframe()
     }
 
+    fun stopServerAsync(stopSelfAfter: Boolean = false) {
+        if (!stopping.compareAndSet(false, true)) return
+        publishState()
+        serviceExec.execute {
+            try {
+                stopServer()
+            } finally {
+                stopping.set(false)
+                publishState()
+                if (stopSelfAfter) {
+                    stopSelf()
+                }
+            }
+        }
+    }
+
     fun stopServer() {
         if (!running.compareAndSet(true, false)) {
             pairingManager.cancel()
             mainHandler.removeCallbacks(pairingTicker)
             mainHandler.removeCallbacks(telemetryTicker)
+            closePendingSockets()
             publishState()
             return
         }
@@ -825,9 +920,11 @@ class CompanionService : Service() {
         mainHandler.removeCallbacks(pairingTicker)
         mainHandler.removeCallbacks(telemetryTicker)
         unregisterNsd()
+        closePendingSockets()
 
         activeSession.getAndSet(null)?.closeQuietly()
         resetCameraCapabilities()
+        releaseWakeLock()
 
         try {
             serverSocket?.close()
@@ -846,12 +943,21 @@ class CompanionService : Service() {
         }
 
         lastNotifiedStatus = null
-        releaseWakeLock()
         try {
             stopForeground(STOP_FOREGROUND_REMOVE)
         } catch (_: Exception) {
         }
         publishState()
+    }
+
+    private fun closePendingSockets() {
+        for (pending in pendingSockets) {
+            try {
+                pending.close()
+            } catch (_: Exception) {
+            }
+        }
+        pendingSockets.clear()
     }
 
     private fun startServer(port: Int) {
@@ -902,7 +1008,7 @@ class CompanionService : Service() {
 
         serverSocket = socket
         running.set(true)
-        acquireWakeLock()
+        refreshLocalAddresses()
         registerNsd(port)
         scheduleTelemetryTicker()
 
@@ -923,6 +1029,15 @@ class CompanionService : Service() {
                 }
                 break
             }
+            if (pendingHandshakes.incrementAndGet() > MAX_PENDING_HANDSHAKES) {
+                pendingHandshakes.decrementAndGet()
+                try {
+                    client.close()
+                } catch (_: Exception) {
+                }
+                continue
+            }
+            pendingSockets.add(client)
             Thread({ handleClient(client) }, "phonecam-client").apply {
                 isDaemon = true
                 start()
@@ -933,8 +1048,10 @@ class CompanionService : Service() {
     private fun handleClient(socket: SSLSocket) {
         var session: ClientSession? = null
         var heartbeatExec: ScheduledExecutorService? = null
+        var handshakeCounted = true
         try {
-            socket.soTimeout = Protocol.READ_TIMEOUT_MS
+            val handshakeDeadlineMs = SystemClock.elapsedRealtime() + HANDSHAKE_DEADLINE_MS
+            socket.soTimeout = HANDSHAKE_SO_TIMEOUT_MS
             socket.tcpNoDelay = true
             socket.sendBufferSize = 64 * 1024
             try {
@@ -959,11 +1076,17 @@ class CompanionService : Service() {
             val peerSha256 = Protocol.sha256Hex(peerCert.encoded)
             val peerPem = IdentityStore.certToPem(peerCert)
 
-            // First control message performs hello or pairing handshake.
+            // First control message performs hello or pairing handshake within a total deadline.
             var authenticated = false
             var claimedName = identityStore.getBySha256(peerSha256)?.name ?: "Laptop"
 
             while (!authenticated && running.get()) {
+                val remMs = handshakeDeadlineMs - SystemClock.elapsedRealtime()
+                if (remMs <= 0L) {
+                    rawWriter.writeJson(Protocol.errorJson("invalid_request", "Handshake timed out."))
+                    return
+                }
+                socket.soTimeout = remMs.coerceIn(500L, HANDSHAKE_SO_TIMEOUT_MS.toLong()).toInt()
                 val frame = Protocol.readFrame(socket.inputStream) ?: return
                 if (frame.type == Protocol.MSG_HEARTBEAT) continue
                 if (frame.type != Protocol.MSG_CTRL) {
@@ -988,37 +1111,11 @@ class CompanionService : Service() {
                             rawWriter.writeJson(Protocol.errorJson("busy", "PhoneCam is busy with another session."))
                             return
                         }
+                        candidate.asyncWriter.start()
                         session = candidate
                         authenticated = true
                         candidate.asyncWriter.enqueueJson(buildHelloOk())
                         publishState()
-                    }
-                    "pair_request" -> {
-                        val token = msg.optString("token", "")
-                        val result = pairingManager.verifyQr(peerSha256, token)
-                        if (result is PairingManager.VerifyResult.Ok) {
-                            val rawName = msg.optString("name", result.expectedName ?: "Laptop")
-                            val rawId = msg.optString("device_id", peerSha256.take(16))
-                            val saved = identityStore.upsert(rawId, rawName, peerPem, peerSha256)
-                            claimedName = saved.name
-                            mainHandler.removeCallbacks(pairingTicker)
-                            val candidate = ClientSession(socket, peerSha256, claimedName, rawWriter)
-                            if (activeSession.compareAndSet(null, candidate)) {
-                                session = candidate
-                                authenticated = true
-                                candidate.asyncWriter.enqueueJson(buildPairOk())
-                                publishState()
-                            } else {
-                                candidate.asyncWriter.close()
-                                rawWriter.writeJson(buildPairOk())
-                                publishState()
-                                return
-                            }
-                        } else {
-                            publishState()
-                            rawWriter.writeJson(Protocol.errorJson("bad_token", "Pairing request rejected or expired."))
-                            return
-                        }
                     }
                     "pair_code" -> {
                         val code = msg.optString("code", "")
@@ -1031,19 +1128,19 @@ class CompanionService : Service() {
                             mainHandler.removeCallbacks(pairingTicker)
                             val candidate = ClientSession(socket, peerSha256, claimedName, rawWriter)
                             if (activeSession.compareAndSet(null, candidate)) {
+                                candidate.asyncWriter.start()
                                 session = candidate
                                 authenticated = true
                                 candidate.asyncWriter.enqueueJson(buildPairOk())
                                 publishState()
                             } else {
-                                candidate.asyncWriter.close()
                                 rawWriter.writeJson(buildPairOk())
                                 publishState()
                                 return
                             }
                         } else {
                             publishState()
-                            rawWriter.writeJson(Protocol.errorJson("bad_token", "Pairing code rejected or expired."))
+                            rawWriter.writeJson(Protocol.errorJson("bad_code", "Pairing code rejected or expired."))
                             return
                         }
                     }
@@ -1054,6 +1151,12 @@ class CompanionService : Service() {
                 }
             }
 
+            pendingSockets.remove(socket)
+            if (handshakeCounted) {
+                handshakeCounted = false
+                pendingHandshakes.decrementAndGet()
+            }
+            socket.soTimeout = Protocol.READ_TIMEOUT_MS
             val current = session ?: return
             heartbeatExec = Executors.newSingleThreadScheduledExecutor().also { exec ->
                 exec.scheduleAtFixedRate(
@@ -1095,11 +1198,16 @@ class CompanionService : Service() {
         } catch (e: Exception) {
             Log.w(TAG, "Unexpected client error", e)
         } finally {
+            pendingSockets.remove(socket)
+            if (handshakeCounted) {
+                pendingHandshakes.decrementAndGet()
+            }
             heartbeatExec?.shutdownNow()
             if (session != null) {
                 session.closeQuietly()
                 if (activeSession.compareAndSet(session, null)) {
                     resetCameraCapabilities()
+                    releaseWakeLock()
                 }
             } else {
                 try {
@@ -1147,6 +1255,9 @@ class CompanionService : Service() {
                     return
                 }
 
+                val gen = sessionGeneration.incrementAndGet()
+                val sid = sessionIdSeq.incrementAndGet()
+                session.sessionId = sid
                 session.asyncWriter.configureStream(config.mode, config.codec)
                 session.streamMode = config.mode
                 session.streamLens = config.lens
@@ -1165,15 +1276,29 @@ class CompanionService : Service() {
                         session.asyncWriter.enqueueFrame(type, ptsUs, payload)
                     },
                     onStopped = { reason ->
+                        if (sessionGeneration.get() != gen) return@MediaStreamer
+                        val summary = streamerRef.get()?.stopSummary()
                         if (session.streamer === streamerRef.get()) {
                             session.streamer = null
                             session.clearStreamStats()
                             resetCameraCapabilities()
+                            releaseWakeLock()
                         }
-                        session.asyncWriter.enqueueJson(Protocol.stoppedJson(reason))
+                        val stoppedObj = Protocol.stoppedJson(reason)
+                            .put("session_id", sid)
+                        if (summary != null) {
+                            stoppedObj.put("video_frames", summary.videoFrames)
+                                .put("audio_frames", summary.audioFrames)
+                                .put("dropped_audio", summary.audioDroppedChunks + session.asyncWriter.droppedAudioFrames)
+                                .put("dropped_video", session.asyncWriter.droppedFrames)
+                                .put("last_video_pts_us", summary.lastVideoPtsUs)
+                                .put("last_audio_pts_us", summary.lastAudioPtsUs)
+                        }
+                        session.asyncWriter.enqueueJson(stoppedObj)
                         publishState()
                     },
                     onCapabilities = { caps ->
+                        if (sessionGeneration.get() != gen) return@MediaStreamer
                         minZoom = caps.minZoom
                         maxZoom = caps.maxZoom
                         zoomRatio = 1f.coerceIn(caps.minZoom, caps.maxZoom)
@@ -1197,6 +1322,7 @@ class CompanionService : Service() {
                     streamer.start()
                 } catch (e: MediaStreamer.StreamStartException) {
                     session.streamer = null
+                    session.sessionId = 0L
                     session.clearStreamStats()
                     resetCameraCapabilities()
                     session.asyncWriter.enqueueJson(
@@ -1205,6 +1331,10 @@ class CompanionService : Service() {
                     publishState()
                     return
                 }
+
+                // Configure queue keyframe detector with the actual negotiated codec (e.g. AVC fallback)
+                // BEFORE any media frames are allowed to flow.
+                session.asyncWriter.setVideoCodec(started.codec)
 
                 // Auto-attach local preview surface if MainActivity already supplied one.
                 if (config.mode != "test") {
@@ -1227,9 +1357,11 @@ class CompanionService : Service() {
                     "${started.width}x${started.height} @ ${started.fps}fps • $micLabel"
                 }
 
+                acquireWakeLock()
                 session.asyncWriter.enqueueJson(
                     JSONObject()
                         .put("type", "started")
+                        .put("session_id", sid)
                         .put("width", started.width)
                         .put("height", started.height)
                         .put("fps", started.fps)
@@ -1241,6 +1373,9 @@ class CompanionService : Service() {
                 if (config.mode != "test") {
                     session.asyncWriter.enqueueJson(buildCameraStateJson(source = "caps"))
                 }
+                // Release media gate strictly AFTER `started` and `camera_state` are queued.
+                streamer.beginStreaming()
+                scheduleTelemetryTicker()
                 publishState()
             }
             "webrtc_offer" -> {
@@ -1276,6 +1411,9 @@ class CompanionService : Service() {
                     return
                 }
 
+                val gen = sessionGeneration.incrementAndGet()
+                val sid = sessionIdSeq.incrementAndGet()
+                session.sessionId = sid
                 session.streamMode = config.mode
                 session.streamLens = config.lens
                 session.bitrateMbps = config.bitrateMbps
@@ -1287,15 +1425,20 @@ class CompanionService : Service() {
                     context = applicationContext,
                     config = config,
                     onStopped = { reason ->
+                        if (sessionGeneration.get() != gen) return@WebRtcStreamer
                         if (session.webrtcStreamer === rtcRef.get()) {
                             session.webrtcStreamer = null
                             session.clearStreamStats()
                             resetCameraCapabilities()
+                            releaseWakeLock()
                         }
-                        session.asyncWriter.enqueueJson(Protocol.stoppedJson(reason))
+                        session.asyncWriter.enqueueJson(
+                            Protocol.stoppedJson(reason).put("session_id", sid),
+                        )
                         publishState()
                     },
                     onCapabilities = { caps ->
+                        if (sessionGeneration.get() != gen) return@WebRtcStreamer
                         minZoom = caps.minZoom
                         maxZoom = caps.maxZoom
                         zoomRatio = 1f.coerceIn(caps.minZoom, caps.maxZoom)
@@ -1320,6 +1463,7 @@ class CompanionService : Service() {
                     rtc.startWithOffer(offerSdp)
                 } catch (e: MediaStreamer.StreamStartException) {
                     session.webrtcStreamer = null
+                    session.sessionId = 0L
                     session.clearStreamStats()
                     resetCameraCapabilities()
                     session.asyncWriter.enqueueJson(
@@ -1343,10 +1487,12 @@ class CompanionService : Service() {
                 val micLabel = if (answer.audio) "Mic ON" else "Mic OFF"
                 session.streamingInfo = "${answer.width}x${answer.height} @ ${answer.fps}fps • WebRTC • $micLabel"
 
+                acquireWakeLock()
                 session.asyncWriter.enqueueJson(
                     JSONObject()
                         .put("type", "webrtc_answer")
                         .put("v", Protocol.PROTOCOL_VERSION)
+                        .put("session_id", sid)
                         .put("sdp", answer.sdp)
                         .put("width", answer.width)
                         .put("height", answer.height)
@@ -1356,18 +1502,48 @@ class CompanionService : Service() {
                         .put("audio_channels", answer.audioChannels),
                 )
                 session.asyncWriter.enqueueJson(buildCameraStateJson(source = "caps"))
+                scheduleTelemetryTicker()
                 publishState()
             }
             "stop" -> {
                 val active = session.streamer
                 val activeRtc = session.webrtcStreamer
+                val wasRecord = session.streamMode == "record"
+                val sid = session.sessionId
+                sessionGeneration.incrementAndGet()
                 session.streamer = null
                 session.webrtcStreamer = null
+                session.sessionId = 0L
+                val summary = if (active != null && wasRecord) {
+                    active.stopAndDrain(timeoutMs = 2_000L)
+                } else {
+                    val s = active?.stopSummary()
+                    active?.stop()
+                    s
+                }
+                activeRtc?.stop()
+                val drained = if (wasRecord && active != null) {
+                    session.asyncWriter.drainMediaQueues(timeoutMs = 2_500L)
+                } else {
+                    true
+                }
+                val droppedVideo = session.asyncWriter.droppedFrames
+                val droppedAudio = session.asyncWriter.droppedAudioFrames
                 session.clearStreamStats()
                 resetCameraCapabilities()
-                activeRtc?.stop()
-                active?.stop()
-                session.asyncWriter.enqueueJson(Protocol.stoppedJson("requested"))
+                releaseWakeLock()
+                val stoppedObj = Protocol.stoppedJson("requested")
+                if (sid > 0L) stoppedObj.put("session_id", sid)
+                stoppedObj.put("drained", drained)
+                if (summary != null) {
+                    stoppedObj.put("video_frames", summary.videoFrames)
+                        .put("audio_frames", summary.audioFrames)
+                        .put("dropped_video", droppedVideo)
+                        .put("dropped_audio", summary.audioDroppedChunks + droppedAudio)
+                        .put("last_video_pts_us", summary.lastVideoPtsUs)
+                        .put("last_audio_pts_us", summary.lastAudioPtsUs)
+                }
+                session.asyncWriter.enqueueJson(stoppedObj)
                 publishState()
             }
             "set_zoom" -> {
@@ -1572,16 +1748,28 @@ class CompanionService : Service() {
         mainHandler.postDelayed(pairingTicker, 1_000L)
     }
 
+    private fun refreshLocalAddresses() {
+        lastAddressRefreshMs = SystemClock.elapsedRealtime()
+        cachedAddresses = try {
+            NetworkUtils.listLocalIpv4Addresses()
+        } catch (_: Exception) {
+            cachedAddresses
+        }
+    }
+
     private fun scheduleTelemetryTicker() {
         mainHandler.removeCallbacks(telemetryTicker)
-        mainHandler.postDelayed(telemetryTicker, 1_000L)
+        val isStreaming = activeSession.get()?.isStreaming == true
+        mainHandler.postDelayed(telemetryTicker, if (isStreaming) STREAM_TELEMETRY_MS else IDLE_TELEMETRY_MS)
     }
 
     private fun publishState() {
         val isRunning = running.get()
+        val isStopping = stopping.get()
         val session = activeSession.get()
         val streaming = session?.isStreaming == true
         val statusText = when {
+            isStopping -> "Stopping…"
             !isRunning -> getString(R.string.status_stopped)
             streaming -> getString(R.string.status_streaming, session?.laptopName ?: "Laptop")
             session != null -> getString(R.string.status_connected, session.laptopName)
@@ -1629,9 +1817,9 @@ class CompanionService : Service() {
             pairingMode = mode,
             pairingCode = pairingManager.currentCodeForDisplay(),
             pairingSecondsLeft = pairingManager.remainingSeconds(),
-            pairingTargetName = pairingManager.currentQrLaptopName(),
+            pairingTargetName = null,
             pairedDevices = if (::identityStore.isInitialized) identityStore.list() else emptyList(),
-            localAddresses = NetworkUtils.listLocalIpv4Addresses(),
+            localAddresses = cachedAddresses.ifEmpty { NetworkUtils.listLocalIpv4Addresses().also { cachedAddresses = it } },
             phoneFingerprintPrefix = if (::identityStore.isInitialized) identityStore.deviceIdPrefix else "",
             lastError = lastError,
         )
@@ -1721,10 +1909,11 @@ class CompanionService : Service() {
 
     private fun acquireWakeLock() {
         try {
+            if (wakeLock?.isHeld == true) return
             val pm = getSystemService(Context.POWER_SERVICE) as PowerManager
-            val wl = pm.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "PhoneCamCompanion::Server").apply {
+            val wl = pm.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "PhoneCamCompanion::Stream").apply {
                 setReferenceCounted(false)
-                acquire()
+                acquire(MAX_WAKELOCK_MS)
             }
             wakeLock = wl
         } catch (e: Exception) {
@@ -1794,6 +1983,13 @@ class CompanionService : Service() {
         private const val CHANNEL_ID = "phonecam_companion"
         private const val NOTIFICATION_ID = 42100
         private const val NSD_SERVICE_TYPE = "_phonecam._tcp."
+        private const val MAX_PENDING_HANDSHAKES = 8
+        private const val HANDSHAKE_DEADLINE_MS = 10_000L
+        private const val HANDSHAKE_SO_TIMEOUT_MS = 4_000
+        private const val STREAM_TELEMETRY_MS = 500L
+        private const val IDLE_TELEMETRY_MS = 2_000L
+        private const val ADDRESS_REFRESH_INTERVAL_MS = 5_000L
+        private const val MAX_WAKELOCK_MS = 4 * 60 * 60 * 1_000L // 4 hours safety timeout
 
         const val ACTION_START = "com.phonecam.companion.action.START"
         const val ACTION_STOP = "com.phonecam.companion.action.STOP"

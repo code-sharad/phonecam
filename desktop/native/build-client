@@ -1,17 +1,69 @@
 #!/usr/bin/env bash
-# Build only the desktop client. Keep the upstream Android server unchanged.
+# Build only the desktop client against a checksum-pinned scrcpy v5.2 source tarball.
+# Keeps the upstream Android server unchanged and caches the verified archive locally.
 set -euo pipefail
 cd "$(dirname "$0")"
+
+SCRCPY_VERSION="5.2"
+SCRCPY_SHA256="c920f5d70b2eec242cf8f227e68ad01a8e75e2e7328ee579940d937986f2ff34"
+SCRCPY_URL="https://codeload.github.com/Genymobile/scrcpy/tar.gz/refs/tags/v${SCRCPY_VERSION}"
+CACHE_DIR="${XDG_CACHE_HOME:-$HOME/.cache}/phonecam"
+CACHED_ARCHIVE="${CACHE_DIR}/scrcpy-v${SCRCPY_VERSION}.tar.gz"
+
+# Verify native library dependencies upfront for actionable errors.
+missing_deps=()
+for pkg in libswscale libavcodec libavformat libavutil sdl2; do
+    if ! pkg-config --exists "$pkg" 2>/dev/null; then
+        missing_deps+=("$pkg")
+    fi
+done
+if (( ${#missing_deps[@]} > 0 )); then
+    echo "Missing pkg-config dependencies: ${missing_deps[*]}" >&2
+    exit 1
+fi
+
 stage=$(mktemp -d)
 trap 'rm -rf "$stage"' EXIT
-archive=${1:-"$stage/scrcpy.tar.gz"}
-if [[ $# == 0 ]]; then
-    curl -fsSL https://codeload.github.com/Genymobile/scrcpy/tar.gz/refs/tags/v5.2 -o "$archive"
+
+# Resolve meson & ninja from PATH, or fall back to an ephemeral uv virtualenv if installed.
+MESON_BIN="$(command -v meson || true)"
+NINJA_BIN="$(command -v ninja || true)"
+if [[ -z "$MESON_BIN" || -z "$NINJA_BIN" ]]; then
+    if command -v uv >/dev/null 2>&1; then
+        echo "meson/ninja not on PATH; provisioning temporarily via uv..." >&2
+        uv venv --quiet "$stage/tools-venv"
+        uv pip install --quiet --python "$stage/tools-venv/bin/python" meson ninja
+        export PATH="$stage/tools-venv/bin:$PATH"
+        MESON_BIN="$stage/tools-venv/bin/meson"
+        NINJA_BIN="$stage/tools-venv/bin/ninja"
+    else
+        echo "Install meson and ninja (or uv) before building phonecam-client." >&2
+        exit 1
+    fi
 fi
-echo "c920f5d70b2eec242cf8f227e68ad01a8e75e2e7328ee579940d937986f2ff34  $archive" | sha256sum -c -
+
+# Archive lookup order: CLI arg -> $SCRCPY_ARCHIVE -> local cache -> verified download.
+if [[ $# -ge 1 ]]; then
+    archive="$1"
+elif [[ -n "${SCRCPY_ARCHIVE:-}" ]]; then
+    archive="$SCRCPY_ARCHIVE"
+elif [[ -f "$CACHED_ARCHIVE" ]]; then
+    archive="$CACHED_ARCHIVE"
+else
+    mkdir -p "$CACHE_DIR"
+    tmp_dl="$stage/scrcpy-v${SCRCPY_VERSION}.tar.gz"
+    echo "Downloading scrcpy v${SCRCPY_VERSION} source tarball..." >&2
+    curl -fsSL --retry 3 --retry-delay 2 "$SCRCPY_URL" -o "$tmp_dl"
+    echo "${SCRCPY_SHA256}  ${tmp_dl}" | sha256sum -c -
+    mv -f "$tmp_dl" "$CACHED_ARCHIVE"
+    archive="$CACHED_ARCHIVE"
+fi
+
+echo "${SCRCPY_SHA256}  ${archive}" | sha256sum -c -
 tar xzf "$archive" -C "$stage"
-src="$stage/scrcpy-5.2"
+src="$stage/scrcpy-${SCRCPY_VERSION}"
 cp monitor.h "$src/app/src/"
+
 python3 - "$src/app" <<'PY'
 import sys
 from pathlib import Path
@@ -19,8 +71,9 @@ from pathlib import Path
 def edit(path, old, new):
     file = Path(sys.argv[1]) / path
     text = file.read_text()
-    assert text.count(old) == 1, old
-    file.write_text(text.replace(old, new))
+    count = text.count(old)
+    assert count == 1, f"{path}: expected 1 match for {old!r}, found {count}"
+    file.write_text(text.replace(old, new, 1))
 
 edit("meson.build", "dependencies = [", "dependencies = [\n    dependency('libswscale'),")
 edit("src/cli.c", "&& !v4l2) {", '&& !v4l2 && !getenv("PHONECAM_SESSION")) {')
@@ -42,8 +95,10 @@ for kind in ("audio", "video"):
             sc_frame_source_add_sink(&s->{kind}_decoder.frame_source, &pc_{kind}.sink);
         }}""")
 PY
-meson setup "$stage/build" "$src" --buildtype=release -Dportable=true \
+
+"$MESON_BIN" setup "$stage/build" "$src" --buildtype=release -Dportable=true \
     -Dcompile_server=false -Dusb=false -Dvaapi=false
-meson compile -C "$stage/build" -j4
+"$MESON_BIN" compile -C "$stage/build" -j"$(nproc)"
 install -m755 "$stage/build/app/scrcpy" phonecam-client
 install -m644 "$src/app/data/scrcpy.png" scrcpy.png
+echo "Built phonecam-client successfully." >&2

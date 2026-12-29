@@ -104,11 +104,10 @@
     <string name="hotspot_tip">Works on Mobile Hotspot and Wi-Fi — no USB debugging needed.</string>
     <string name="label_pairing">Pair New Laptop</string>
     <string name="label_paired_laptops">Paired Laptops</string>
-    <string name="paired_empty">No laptops paired yet. Pair once over QR or 6-digit code.</string>
+    <string name="paired_empty">No laptops paired yet. Pair once using a 6-digit code.</string>
     <string name="action_start_server">Start listening</string>
     <string name="action_stop_server">Stop</string>
-    <string name="action_pair_qr">Pair via QR</string>
-    <string name="action_pair_code">6-digit code</string>
+    <string name="action_pair_code">Show 6-digit code</string>
     <string name="action_cancel_pairing">Cancel pairing</string>
     <string name="action_unpair">Unpair</string>
     <string name="action_dim_screen">Dim</string>
@@ -123,15 +122,11 @@
     <string name="dim_status_standby">Standby · %1$s</string>
 
     <!-- Misc -->
-    <string name="qr_hint">Point at the QR code shown in PhoneCam on your laptop.</string>
-    <string name="qr_invalid">Not a PhoneCam pairing QR code</string>
-    <string name="qr_camera_error">Unable to open rear camera for QR scanning.</string>
     <string name="cancel">Cancel</string>
     <string name="notif_channel_name">PhoneCam Streaming Service</string>
     <string name="notif_channel_desc">Shows when PhoneCam is listening for or streaming to a paired laptop.</string>
     <string name="notif_title">PhoneCam Companion</string>
     <string name="notif_stop">Stop</string>
     <string name="pair_code_waiting">Enter this code in PhoneCam on your laptop (%1$ds left)</string>
-    <string name="pair_qr_waiting">Waiting for %1$s to connect (%2$ds left)</string>
     <string name="perm_required">Camera and microphone permissions are required to start the companion server.</string>
 </resources>

@@ -87,11 +87,13 @@ func (c *trackClock) startMillis(rate int64) (int64, bool) {
 }
 
 // OggWriter advances its clock by decoded samples, ignoring RTP timestamps.
-// Reorder short bursts and insert 20 ms Opus silence in missing packet slots.
+// Reorder short bursts and insert 20 ms Opus silence across any missing audio gap
+// so dropped packets or encoder stalls cannot collapse the audio timeline.
 type opusReceiver struct {
-	sb      *samplebuilder.SampleBuilder
-	started bool
-	last    uint32
+	sb           *samplebuilder.SampleBuilder
+	started      bool
+	last         uint32
+	silenceCount int64
 }
 
 func newOpusReceiver() *opusReceiver {
@@ -114,11 +116,13 @@ func (a *opusReceiver) push(pkt *rtp.Packet, write func(*rtp.Packet) error) erro
 			if delta <= 0 {
 				continue
 			}
-			if s.PrevDroppedPackets > 0 && delta <= 48000*5 && delta%960 == 0 {
-				for gap := int32(960); gap < delta; gap += 960 {
+			// Fill any gap >= 2 Opus frames (40 ms) up to 30 s, regardless of alignment.
+			if delta >= 1920 && delta <= 48000*30 {
+				for gap := int32(960); gap <= delta-960; gap += 960 {
 					if err := write(&rtp.Packet{Payload: []byte{0xf8, 0xff, 0xfe}}); err != nil {
 						return err
 					}
+					a.silenceCount++
 				}
 			}
 		}

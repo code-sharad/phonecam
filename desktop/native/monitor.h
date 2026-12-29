@@ -6,7 +6,9 @@
 struct pc_monitor {
     struct sc_frame_sink sink;
     struct SwsContext *scale;
-    uint64_t last;
+    uint64_t last_video;
+    uint64_t last_audio;
+    uint64_t frame_seq;
     uint8_t *rgba;
     float peak;
 };
@@ -59,15 +61,15 @@ pc_push(struct sc_frame_sink *sink, const AVFrame *frame) {
                 if (a > m->peak && a < 8) m->peak = a;
             }
         }
-        if (now - m->last >= 65) {
+        if (now - m->last_audio >= 65) {
             char text[32];
             int n = snprintf(text, sizeof(text), "%u", (unsigned) (m->peak * 32768));
             pc_publish("peak", text, n);
-            m->last = now;
+            m->last_audio = now;
             m->peak = 0;
         }
-    } else if (now - m->last >= 48) {
-        m->last = now;
+    } else if (now - m->last_video >= 29) {
+        m->last_video = now;
         int width = frame->width;
         int height = frame->height;
         if (width <= 0 || height <= 0
@@ -82,7 +84,12 @@ pc_push(struct sc_frame_sink *sink, const AVFrame *frame) {
             int pitch[] = {width * 4, 0, 0, 0};
             if (sws_scale(m->scale, (const uint8_t *const *) frame->data,
                           frame->linesize, 0, height, pixels, pitch) == height) {
+                char seq[32];
+                int sn = snprintf(seq, sizeof(seq), "%" PRIu64, ++m->frame_seq);
                 pc_publish("frame", m->rgba, (size_t) width * height * 4);
+                if (sn > 0 && (size_t) sn < sizeof(seq)) {
+                    pc_publish("frame_seq", seq, (size_t) sn);
+                }
             }
         }
     }

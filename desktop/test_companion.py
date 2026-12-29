@@ -57,20 +57,22 @@ def _split_adts_frames(data):
 
 
 def _split_h264_access_units(data):
-    marker = b"\x00\x00\x00\x01"
     positions = []
-    start = 0
-    while True:
-        idx = data.find(marker, start)
+    pos = 0
+    n = len(data)
+    while pos + 3 < n:
+        idx = data.find(b"\x00\x00\x01", pos)
         if idx == -1:
             break
-        positions.append(idx)
-        start = idx + 4
+        start = idx - 1 if idx > 0 and data[idx - 1] == 0 else idx
+        hdr = idx + 3
+        positions.append((start, hdr))
+        pos = idx + 3
     nals = []
-    for i, pos in enumerate(positions):
-        end = positions[i + 1] if i + 1 < len(positions) else len(data)
-        nal = data[pos:end]
-        nal_type = nal[4] & 0x1F
+    for i, (start, hdr) in enumerate(positions):
+        end = positions[i + 1][0] if i + 1 < len(positions) else n
+        nal = data[start:end]
+        nal_type = data[hdr] & 0x1F
         nals.append((nal_type, nal))
     units = []
     prefix = bytearray()
@@ -93,7 +95,7 @@ class MockPhoneServer:
     """Loopback TLS 1.3 mTLS mock Android companion server."""
 
     def __init__(self, cert_path, key_path, trusted_client_pems,
-                 paired_fps=None, pair_token=None, pair_code=None,
+                 paired_fps=None, pair_code=None,
                  device_name="MockPixel", video_units=None, audio_frames=None,
                  stats_msgs=None, stall_on_start=False,
                  require_tls_client_auth=True, echo_secret_on_error=False):
@@ -104,7 +106,6 @@ class MockPhoneServer:
         self.phone_id = self.phone_fp[:16]
         self.device_name = device_name
         self.paired_fps = set(paired_fps or [])
-        self.pair_token = pair_token
         self.pair_code = pair_code
         self.video_units = list(video_units or [])
         self.audio_frames = list(audio_frames or [])
@@ -185,23 +186,6 @@ class MockPhoneServer:
                     continue
                 ctrl = cp.parse_ctrl(payload)
                 ctype = ctrl.get("type")
-
-                if ctype == "pair_request":
-                    tok = ctrl.get("token", "")
-                    if self.pair_token and cp.hmac.compare_digest(tok, self.pair_token):
-                        self.pair_token = None
-                        self.paired_fps.add(client_fp)
-                        cp.send_ctrl(ssock, {
-                            "type": "pair_ok",
-                            "v": 1,
-                            "device_id": self.phone_id,
-                            "name": self.device_name,
-                            "phone_fp": self.phone_fp,
-                        })
-                    else:
-                        msg = f"Invalid token {tok}" if self.echo_secret_on_error else "Bad token"
-                        cp.send_ctrl(ssock, {"type": "error", "code": "bad_token", "message": msg})
-                    return
 
                 if ctype == "pair_code":
                     code = ctrl.get("code", "")
@@ -455,26 +439,187 @@ class CompanionUnitTests(unittest.TestCase):
                 ("100.70.5.9", 42105, "mdns"),
                 ("100.80.1.2", 42100, "cached"),
             ])
+            # Explicit endpoint with unset discovery must short-circuit without calling gateway/mDNS.
+            with patch.object(cp, "default_gateway", side_effect=AssertionError("must skip gateway")):
+                with patch.object(cp, "mdns_discover", side_effect=AssertionError("must skip mdns")):
+                    self.assertEqual(
+                        cp.candidate_endpoints(store, explicit="10.0.0.5:42999"),
+                        [("10.0.0.5", 42999, "explicit")],
+                    )
             with self.assertRaises(cp.CompanionError):
                 cp.candidate_endpoints(store, explicit="bad:99999", gateway=None, mdns=[])
 
-    def test_qr_payload_and_png(self):
+    def test_ts_muxer_preserves_video_gap_and_recovery_metadata(self):
         with tempfile.TemporaryDirectory() as tmp:
-            fp = "a" * 64
-            sess = cp.new_pair_session(fp, laptop_name="arch-box")
-            parsed = json.loads(sess["payload_json"])
-            self.assertEqual(parsed["v"], 1)
-            self.assertEqual(parsed["kind"], "phonecam-pair")
-            self.assertEqual(parsed["laptop_fp"], fp)
-            self.assertEqual(parsed["name"], "arch-box")
-            self.assertRegex(parsed["token"], r"^[0-9a-f]{32}$")
-            self.assertEqual(sess["payload_json"], json.dumps(parsed, separators=(",", ":")))
+            folder = Path(tmp)
+            rec = folder / "Recovery-20261229-000000-gap"
+            rec.mkdir()
+            raw_hevc = rec / "raw.hevc"
+            ts_path = rec / "video.ts"
+            audio_path = rec / "mic.wav"
+            base = ["ffmpeg", "-nostdin", "-loglevel", "error", "-f", "lavfi", "-i"]
+            sp.run(base + [
+                "testsrc2=size=160x90:rate=30:duration=2", "-c:v", "libx265",
+                "-preset", "ultrafast", "-x265-params", "bframes=0:pools=1:log-level=error",
+                "-f", "hevc", str(raw_hevc),
+            ], check=True)
+            sp.run(base + ["sine=duration=3", "-ar", "48000", str(audio_path)], check=True)
+            data = raw_hevc.read_bytes()
+            sizes = [
+                int(line) for line in sp.check_output([
+                    "ffprobe", "-v", "error", "-f", "hevc", "-select_streams", "v",
+                    "-show_entries", "packet=size", "-of", "csv=p=0", str(raw_hevc),
+                ], text=True).splitlines() if line.strip()
+            ]
+            units = []
+            offset = 0
+            for sz in sizes:
+                units.append(data[offset:offset + sz])
+                offset += sz
+            self.assertEqual(len(units), 60)
+            with ts_path.open("wb") as f:
+                mux = cp._TsMuxer(f, codec="hevc")
+                for i, au in enumerate(units):
+                    # Inject a 1-second gap between frame 29 and frame 30.
+                    pts_us = (i * 33333) + (1_000_000 if i >= 30 else 0)
+                    mux.write(au, pts_us, is_key=cp.is_hevc_keyframe(au))
+                video_duration = mux.pts_90k / 90000.0 + 1.0 / 30.0
+                frame_count = mux.frame_count
+            cp._write_recovery_metadata(rec, {"codec": "hevc", "video_file": "video.ts", "video_frames": frame_count})
+            listed = cp.list_recovery_folders(folder)
+            self.assertEqual(len(listed), 1)
+            self.assertEqual(listed[0]["meta"]["codec"], "hevc")
+            out = cp._finalize_video_mp4(
+                folder, ts_path, None, audio_path, 30, 3.5,
+                align_audio=True, video_frames=frame_count, video_duration=video_duration, codec="hevc",
+            )
+            pts_lines = sp.check_output([
+                "ffprobe", "-v", "error", "-select_streams", "v", "-show_entries",
+                "packet=pts_time", "-of", "csv=p=0", str(out),
+            ], text=True).splitlines()
+            gap = float(pts_lines[30]) - float(pts_lines[29])
+            self.assertAlmostEqual(gap, 1.033, delta=0.02)
 
-            out_png = Path(tmp) / "pair.png"
-            cp.render_qr_png(sess["payload_json"], out_png)
-            self.assertEqual(stat.S_IMODE(out_png.stat().st_mode), 0o600)
-            raw = out_png.read_bytes()
-            self.assertTrue(raw.startswith(b"\x89PNG\r\n\x1a\n"))
+    def test_ts_muxer_zero_cumulative_drift_30min_2997fps(self):
+        import io
+        # 54,000 frames at 29.97 fps (30000/1001) = ~30 minutes of recording.
+        sink = io.BytesIO()
+        mux = cp._TsMuxer(sink, codec="h264")
+        frame_us = 1_000_000.0 * 1001.0 / 30_000.0
+        au = b"\x00\x00\x00\x01\x65\x88"  # minimal IDR marker
+        # Test start, middle, and end timestamps without writing 54k full payloads in RAM.
+        for i in range(0, 54_000, 1):
+            if i % 600 == 0 or i == 53_999:
+                mux.write(au, int(round(i * frame_us)), is_key=(i == 0))
+        expected_end_90k = int(round((53_999 * frame_us) * 90.0 / 1000.0))
+        self.assertLessEqual(abs(mux.pts_90k - expected_end_90k), 1)
+
+    def test_audio_gap_writer_preserves_timeline_and_decodes_cleanly(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            t = Path(tmp)
+            src_aac = t / "src.aac"
+            gapped_aac = t / "gapped.aac"
+            sp.run([
+                "ffmpeg", "-nostdin", "-loglevel", "error", "-y",
+                "-f", "lavfi", "-i", "sine=frequency=440:duration=1",
+                "-ar", "48000", "-ac", "1", "-c:a", "aac", "-b:a", "128k",
+                "-f", "adts", str(src_aac),
+            ], check=True)
+            frames = _split_adts_frames(src_aac.read_bytes())
+            self.assertGreater(len(frames), 40)
+            frame_us = 1024 * 1_000_000.0 / 48_000.0
+            half = len(frames) // 2
+            with gapped_aac.open("wb") as f:
+                writer = cp._AudioGapWriter(f)
+                for idx, fr in enumerate(frames):
+                    pts_us = int(round(idx * frame_us)) + (1_000_000 if idx >= half else 0)
+                    writer.write(fr, pts_us)
+            self.assertGreaterEqual(writer.inserted_silence_frames, 45)
+            self.assertAlmostEqual(writer.inserted_silence_ms, 1000, delta=25)
+            # Confirm FFmpeg decodes the stitched ADTS stream to the exact sample count
+            # (raw ADTS header duration is only a bitrate estimate, so verify decoded PCM).
+            pcm = sp.check_output([
+                "ffmpeg", "-nostdin", "-loglevel", "error", "-i", str(gapped_aac),
+                "-f", "s16le", "-ar", "48000", "-ac", "1", "pipe:1",
+            ])
+            decoded_samples = len(pcm) // 2
+            self.assertEqual(decoded_samples, writer.written_frames * 1024)
+            decoded_sec = decoded_samples / 48_000.0
+            self.assertAlmostEqual(decoded_sec, 2.0, delta=0.05)
+
+    def test_cli_recover_and_discard_and_keep_on_failure(self):
+        script = str(Path(__file__).resolve().parent / "companion.py")
+        with tempfile.TemporaryDirectory() as tmp:
+            folder = Path(tmp)
+            rec = folder / "Recovery-20261229-010203-abc"
+            rec.mkdir()
+            raw_hevc = rec / "raw.hevc"
+            ts_path = rec / "video.ts"
+            aac_path = rec / "audio.aac"
+            base = ["ffmpeg", "-nostdin", "-loglevel", "error", "-f", "lavfi", "-i"]
+            sp.run(base + [
+                "testsrc2=size=160x90:rate=30:duration=1", "-c:v", "libx265",
+                "-preset", "ultrafast", "-x265-params", "bframes=0:pools=1:log-level=error",
+                "-f", "hevc", str(raw_hevc),
+            ], check=True)
+            sp.run(base + [
+                "sine=duration=1", "-ar", "48000", "-ac", "1", "-c:a", "aac",
+                "-f", "adts", str(aac_path),
+            ], check=True)
+            data = raw_hevc.read_bytes()
+            sizes = [
+                int(line) for line in sp.check_output([
+                    "ffprobe", "-v", "error", "-f", "hevc", "-select_streams", "v",
+                    "-show_entries", "packet=size", "-of", "csv=p=0", str(raw_hevc),
+                ], text=True).splitlines() if line.strip()
+            ]
+            with ts_path.open("wb") as f:
+                mux = cp._TsMuxer(f, codec="hevc")
+                off = 0
+                for i, sz in enumerate(sizes):
+                    au = data[off:off + sz]
+                    off += sz
+                    mux.write(au, i * 33333, is_key=cp.is_hevc_keyframe(au))
+                dur = mux.pts_90k / 90000.0 + 1.0 / 30.0
+                fc = mux.frame_count
+            raw_hevc.unlink()
+            cp._write_recovery_metadata(rec, {
+                "codec": "hevc", "video_file": "video.ts", "audio_file": "audio.aac",
+                "width": 160, "height": 90, "fps": 30, "video_frames": fc,
+                "video_duration": dur, "av_offset_ms": 0,
+            })
+
+            # Recovery list finds the interrupted take.
+            listed = sp.run([sys.executable, "-B", script, "recovery", "--output-dir", str(folder)],
+                            check=True, capture_output=True, text=True)
+            self.assertEqual(len(json.loads(listed.stdout)["folders"]), 1)
+
+            # Successful recover writes MP4 and removes Recovery-* only after validation.
+            ok = sp.run([sys.executable, "-B", script, "recover", str(rec)],
+                        check=True, capture_output=True, text=True)
+            self.assertTrue(ok.stdout.startswith("partial PhoneCam-"), ok.stdout)
+            self.assertFalse(rec.exists())
+            mp4s = list(folder.glob("PhoneCam-*.mp4"))
+            self.assertEqual(len(mp4s), 1)
+            tracks, out_dur = capture.probe(mp4s[0])
+            self.assertEqual(set(tracks), {"audio", "video"})
+            self.assertAlmostEqual(out_dur, 1.0, delta=0.2)
+
+            # Corrupt recovery folder fails loudly AND retains source files untouched.
+            bad = folder / "Recovery-20261229-010204-bad"
+            bad.mkdir()
+            (bad / "video.ts").write_bytes(b"corrupt")
+            (bad / "audio.aac").write_bytes(b"corrupt")
+            fail = sp.run([sys.executable, "-B", script, "recover", str(bad)],
+                          capture_output=True, text=True)
+            self.assertEqual(fail.returncode, 1)
+            self.assertTrue((bad / "video.ts").exists())
+
+            # --discard removes the folder cleanly.
+            disc = sp.run([sys.executable, "-B", script, "recover", "--discard", str(bad)],
+                          check=True, capture_output=True, text=True)
+            self.assertTrue(disc.stdout.startswith("discarded "))
+            self.assertFalse(bad.exists())
 
     def test_frame_codec_partial_and_rejections(self):
         sock = FakePartialSocket(b"")
@@ -630,7 +775,7 @@ class CompanionUnitTests(unittest.TestCase):
             order = []
             orig_publish = cp._publish_atomic
             def spy_publish(sdir, name, data):
-                order.append((name, data))
+                order.append((name, bytes(data)))
                 return orig_publish(sdir, name, data)
 
             shm_dir3 = Path(tmp) / "order"
@@ -810,35 +955,6 @@ class CompanionLoopbackTLSTests(unittest.TestCase):
             "phone_crt": phone_crt, "phone_key": phone_key, "phone_pem": phone_pem, "phone_fp": phone_fp,
             "impostor_crt": impostor_crt, "impostor_key": impostor_key,
         }
-
-    def test_qr_pairing_wrong_token_and_no_leak(self):
-        with tempfile.TemporaryDirectory() as tmp:
-            ids = self._make_identities(tmp)
-            store = cp.PairedStore(ids["laptop_tls"])
-            sess = cp.new_pair_session(ids["laptop_fp"])
-            wrong_token = "f" * 32
-
-            server = MockPhoneServer(
-                ids["phone_crt"], ids["phone_key"],
-                trusted_client_pems=[ids["laptop_pem"]],
-                pair_token=sess["token"],
-                echo_secret_on_error=True,
-            ).start()
-            try:
-                with self.assertRaises(cp.CompanionError) as ctx:
-                    cp.pair_with_phone(ids["laptop_tls"], store, "127.0.0.1", server.port,
-                                       token=wrong_token, timeout=5.0)
-                self.assertNotIn(wrong_token, str(ctx.exception))
-                self.assertIsNone(store.primary())
-
-                rec = cp.pair_with_phone(ids["laptop_tls"], store, "127.0.0.1", server.port,
-                                         token=sess["token"], timeout=5.0)
-                self.assertEqual(rec["sha256"], ids["phone_fp"])
-                self.assertIn("TLSv1.3", server.negotiated_versions)
-                self.assertIn(ids["laptop_fp"], server.seen_client_fps)
-                self.assertEqual(store.primary()["sha256"], ids["phone_fp"])
-            finally:
-                server.close()
 
     def test_code_pairing_wrong_code_and_no_leak(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -1285,10 +1401,18 @@ class CompanionLoopbackTLSTests(unittest.TestCase):
                 self.assertEqual(frame_file.stat().st_size, 1280 * 720 * 4)
                 self.assertTrue(seq_file.exists())
                 self.assertGreaterEqual(int(seq_file.read_text(encoding="ascii")), 1)
-                self.assertEqual(res["stats"], {"fps": 30.0, "dropped": 1, "battery": 90.0, "temp_c": 34.5})
+                expected_stats = {
+                    "capture_fps": 30.0,
+                    "codec_video": "h264",
+                    "dropped": 1,
+                    "battery": 90.0,
+                    "temp_c": 34.5,
+                    "transport": "tcp",
+                }
+                self.assertEqual(res["stats"], expected_stats)
                 self.assertEqual(
                     json.loads((shm_dir / "stats").read_text(encoding="utf-8")),
-                    {"fps": 30.0, "dropped": 1, "battery": 90.0, "temp_c": 34.5},
+                    expected_stats,
                 )
             finally:
                 server.close()
@@ -1369,15 +1493,12 @@ class CompanionLoopbackTLSTests(unittest.TestCase):
                          check=True, capture_output=True, text=True)
             self.assertTrue(unp.stdout.startswith("unpaired "))
 
-            qr_out = Path(tmp) / "cli_qr.png"
-            qr_proc = sp.run(
-                [sys.executable, "-B", script, "pair-qr", "--ip", "127.0.0.1:1",
-                 "--out", str(qr_out), "--timeout", "1", *tls_arg],
-                input="\n", capture_output=True, text=True, timeout=10,
+            removed = sp.run(
+                [sys.executable, "-B", script, "pair-qr", *tls_arg],
+                capture_output=True, text=True, timeout=10,
             )
-            self.assertEqual(qr_proc.returncode, 1)
-            self.assertIn(f"qr {qr_out}", qr_proc.stdout)
-            self.assertFalse(qr_out.exists())
+            self.assertEqual(removed.returncode, 1)
+            self.assertIn("Unknown subcommand", removed.stdout)
 
 
 class CameraControlsTests(unittest.TestCase):

@@ -103,7 +103,7 @@ fn conn_status_subtitle(s: State) -> str {
                     "Open PhoneCam Companion on your phone."
                 }
             } else {
-                "Pair once using QR code or a 6-digit code."
+                "Pair once with a 6-digit PIN code."
             }
         }
         .Usb => {
@@ -543,9 +543,8 @@ fn camera_panel(s: State, mut v: ui.View<Msg>, width: f32, stage_h: f32, gap: f3
 
 fn conn_sheet(s: State, mut v: ui.View<Msg>, vw: f32, vh: f32) {
     let busy = s.conn_op != .None
-    let qr_active = s.conn_op == .CompPairQr
     let idle = s.mode == .Idle && !busy
-    let can_switch_tab = s.mode == .Idle && (!busy || qr_active)
+    let can_switch_tab = s.mode == .Idle && !busy
     let panel_w = std.num.min(520.0f32, std.num.max(260.0f32, vw - 32.0))
     let compact = panel_w < 340.0
     let outer_pad = if compact { 12.0 } else { 18.0 }
@@ -592,7 +591,6 @@ fn conn_sheet(s: State, mut v: ui.View<Msg>, vw: f32, vh: f32) {
     let sep_line = v.style(ui.Style { bg: .Some(color(0x2e2c32)) })
     let dot_style = v.style(ui.Style { bg: .Some(color(status_dot_color(s.link, busy))), radius: 4.0 })
     let row = ui.Box { w: .Fill, gap: 8.0, align: .Center }
-    let qr_dim = std.num.min(240.0f32, std.num.max(140.0f32, panel_w - outer_pad * 2.0 - 60.0))
 
     v.col("sheet_backdrop", ui.Box { w: .Fill, h: .Fill, style: backdrop, align: .Center, justify: .Center }) { mut v =>
         v.key(.Escape, ui.Mods {}, .CloseConn)
@@ -637,30 +635,10 @@ fn conn_sheet(s: State, mut v: ui.View<Msg>, vw: f32, vh: f32) {
                         }
                         v.col("comp_pair_card", ui.Box { w: .Fill, style: card_style, gap: 10.0 }) { mut v =>
                             v.text("comp_pair_h", "Pair phone", card_title)
-                            v.text_box("comp_pair_steps", "Tap Pair laptop in PhoneCam Companion to pin both devices over encrypted mTLS.", .Fill, .Hug, muted)
-                            v.row("comp_qr_row", row) { mut v =>
-                                if qr_active {
-                                    cancel_button(mut v, "Cancel QR", .CancelQr)
-                                } else {
-                                    button(mut v, "Show QR code", .CompPairQrMsg, false, idle)
-                                }
-                            }
-                            if !s.qr_image.is_none() {
-                                let qr_pad = v.style(ui.Style { bg: .Some(color(0xffffff)), pad: ui.Insets.all(14.0), radius: 10.0 })
-                                v.col("qr_box", ui.Box { w: .Fill, align: .Center, justify: .Center }) { mut v =>
-                                    v.col("qr_frame", ui.Box { w: .Hug, h: .Hug, style: qr_pad, align: .Center, justify: .Center }) { mut v =>
-                                        v.image("qr_img", ui.Size { w: qr_dim, h: qr_dim }, s.qr_image)
-                                    }
-                                }
-                            }
-                            v.row("comp_or_row", ui.Box { w: .Fill, gap: 8.0, align: .Center }) { mut v =>
-                                v.rect("or_left", ui.Box { w: .Fill, h: .Fixed(1.0), style: sep_line })
-                                v.text_box("or_text", "or enter 6-digit code", .Hug, .Hug, small)
-                                v.rect("or_right", ui.Box { w: .Fill, h: .Fixed(1.0), style: sep_line })
-                            }
+                            v.text_box("comp_pair_steps", "Open PhoneCam Companion on your phone, tap Show 6-digit code, and enter it below to pin both devices over encrypted mTLS.", .Fill, .Hug, muted)
                             v.field("comp_code_f", "6-digit code", s.comp_code, spec, |move value| Msg.CompCode(move value))
                             v.row("comp_code_row", row) { mut v =>
-                                button(mut v, "Pair with code", .CompPairCodeMsg, false, idle)
+                                button(mut v, "Pair with code", .CompPairCodeMsg, idle && !s.comp_paired, idle)
                             }
                         }
                     } else if s.transport == .Wifi {

@@ -1,7 +1,7 @@
 """PhoneCam Linux Companion worker for direct mTLS streaming and pairing.
 
 Implements docs/companion-protocol.md v1 using the Python standard library
-plus system CLI tools (openssl, ip, avahi-browse, qrencode, ffmpeg, ffprobe,
+plus system CLI tools (openssl, ip, avahi-browse, ffmpeg, ffprobe,
 ffplay, parec, pacat, pactl).
 """
 
@@ -63,7 +63,8 @@ _UNSET = object()
 
 _SAFE_ERROR_MESSAGES = {
     "unpaired": "Laptop is not paired.",
-    "bad_token": "Pairing rejected. Check the QR code and try again.",
+    "bad_code": "Pairing rejected. Check the 6-digit code and try again.",
+    "bad_token": "Pairing rejected. Check the 6-digit code and try again.",
     "bad_code": "Pairing rejected. Check the 6-digit code and try again.",
     "expired": "Pairing window expired.",
     "busy": "Phone camera is already in use.",
@@ -559,6 +560,9 @@ def candidate_endpoints(store, explicit="", default_port=DEFAULT_PORT,
     if explicit:
         host, port = parse_endpoint(explicit, default_port=default_port)
         add(host, port, "explicit")
+        # Short-circuit explicit connections when callers did not supply explicit discovery fixtures.
+        if gateway is _UNSET and mdns is _UNSET:
+            return candidates
 
     primary = store.primary() if store is not None else None
     gw_port = default_port
@@ -569,6 +573,14 @@ def candidate_endpoints(store, explicit="", default_port=DEFAULT_PORT,
     if gw and valid_ipv4(gw):
         add(gw, gw_port, "gateway")
 
+    # Prefer last verified cached addresses before slower mDNS discovery in auto mode.
+    if store is not None and mdns is _UNSET:
+        for rec in store.all():
+            rec_port = rec["port"]
+            for ip in rec.get("last_ips", []):
+                if valid_host(ip):
+                    add(ip, rec_port, "cached")
+
     discovered = mdns_discover() if mdns is _UNSET else (mdns or [])
     for item in discovered:
         ip = item.get("ip")
@@ -576,7 +588,7 @@ def candidate_endpoints(store, explicit="", default_port=DEFAULT_PORT,
         if valid_ipv4(ip) and valid_port(port):
             add(ip, port, "mdns")
 
-    if store is not None:
+    if store is not None and mdns is not _UNSET:
         for rec in store.all():
             rec_port = rec["port"]
             for ip in rec.get("last_ips", []):
@@ -584,111 +596,6 @@ def candidate_endpoints(store, explicit="", default_port=DEFAULT_PORT,
                     add(ip, rec_port, "cached")
 
     return candidates
-
-
-# ---------------------------------------------------------------------------
-# QR pairing payload & PNG rendering
-# ---------------------------------------------------------------------------
-
-def new_pair_session(laptop_fp, laptop_name=None, ttl=PAIR_WINDOW_SECONDS):
-    if not valid_sha256(laptop_fp):
-        raise CompanionError("Invalid laptop certificate fingerprint.")
-    name = _clean_text(laptop_name, default_laptop_name(), max_len=64)
-    token = secrets.token_hex(16)
-    now = time.time()
-    mono = time.monotonic()
-    payload = {
-        "v": 1,
-        "kind": "phonecam-pair",
-        "laptop_fp": laptop_fp,
-        "token": token,
-        "name": name,
-    }
-    payload_json = json.dumps(payload, separators=(",", ":"), ensure_ascii=True)
-    return {
-        "v": 1,
-        "kind": "phonecam-pair",
-        "laptop_fp": laptop_fp,
-        "token": token,
-        "name": name,
-        "created_at": now,
-        "expires_at": now + ttl,
-        "expires_mono": mono + ttl,
-        "used": False,
-        "payload": payload,
-        "payload_json": payload_json,
-    }
-
-
-def render_qr_png(payload_json, out_path):
-    if not isinstance(payload_json, str) or not payload_json:
-        raise CompanionError("Invalid QR payload.")
-    if not shutil.which("qrencode"):
-        raise CompanionError("Install qrencode before QR pairing.")
-    dest = Path(out_path)
-    dest.parent.mkdir(parents=True, exist_ok=True)
-    fd, tmp_name = tempfile.mkstemp(prefix=".qr-", suffix=".png", dir=dest.parent)
-    os.close(fd)
-    tmp_path = Path(tmp_name)
-    try:
-        _chmod_safe(tmp_path, 0o600)
-        sp.run(
-            ["qrencode", "-t", "PNG", "-o", str(tmp_path), "-s", "6", "-m", "2",
-             "--", payload_json],
-            check=True, stdin=sp.DEVNULL, capture_output=True, text=True, timeout=10,
-        )
-        _chmod_safe(tmp_path, 0o600)
-        os.replace(tmp_path, dest)
-        _chmod_safe(dest, 0o600)
-    except (OSError, sp.SubprocessError) as exc:
-        try:
-            tmp_path.unlink(missing_ok=True)
-        except OSError:
-            pass
-        raise CompanionError("Failed to render QR code.") from None
-    return dest
-
-
-def render_qr_rgba(png_path, rgba_path, size=240):
-    """Convert a QR PNG into raw square RGBA pixels (0o600, atomic) for Blood UI."""
-    if not shutil.which("ffmpeg"):
-        raise CompanionError("Install ffmpeg before QR pairing.")
-    if not isinstance(size, int) or isinstance(size, bool) or not 64 <= size <= 1024:
-        raise CompanionError("Invalid QR image size.")
-    dest = Path(rgba_path)
-    dest.parent.mkdir(parents=True, exist_ok=True)
-    fd, tmp_name = tempfile.mkstemp(prefix=".qr-", suffix=".rgba", dir=dest.parent)
-    os.close(fd)
-    tmp_path = Path(tmp_name)
-    try:
-        _chmod_safe(tmp_path, 0o600)
-        sp.run(
-            [
-                "ffmpeg", "-nostdin", "-loglevel", "error", "-y",
-                "-i", str(png_path),
-                "-vf", f"scale={size}:{size}:flags=neighbor",
-                "-f", "rawvideo", "-pix_fmt", "rgba", str(tmp_path),
-            ],
-            check=True, stdin=sp.DEVNULL, capture_output=True, text=True, timeout=10,
-        )
-        if tmp_path.stat().st_size != size * size * 4:
-            raise CompanionError("Failed to render QR pixels.")
-        _chmod_safe(tmp_path, 0o600)
-        os.replace(tmp_path, dest)
-        _chmod_safe(dest, 0o600)
-    except CompanionError:
-        try:
-            tmp_path.unlink(missing_ok=True)
-        except OSError:
-            pass
-        raise
-    except (OSError, sp.SubprocessError):
-        try:
-            tmp_path.unlink(missing_ok=True)
-        except OSError:
-            pass
-        raise CompanionError("Failed to render QR pixels.") from None
-    return dest, size, size
 
 
 # ---------------------------------------------------------------------------
@@ -835,17 +742,11 @@ def _recv_ctrl_until(sock, deadline, secrets_to_scrub=()):
         return parse_ctrl(payload)
 
 
-def pair_with_phone(tls_dir, store, ip, port=DEFAULT_PORT, token=None, code=None,
+def pair_with_phone(tls_dir, store, ip, port=DEFAULT_PORT, code=None,
                     laptop_name=None, timeout=10.0):
-    """Pair with a phone over TLS using either a QR token or a 6-digit code."""
-    if (token is None) == (code is None):
-        raise CompanionError("Specify either a QR token or a 6-digit pairing code.")
-    if token is not None:
-        if not isinstance(token, str) or not _HEX32_RE.fullmatch(token):
-            raise CompanionError("Invalid pairing token format.")
-    if code is not None:
-        if not isinstance(code, str) or not _CODE6_RE.fullmatch(code):
-            raise CompanionError("Pairing code must be 6 digits.")
+    """Pair with a phone over TLS using the 6-digit PIN code shown on the phone."""
+    if not isinstance(code, str) or not _CODE6_RE.fullmatch(code):
+        raise CompanionError("Pairing code must be 6 digits.")
     if not valid_host(ip) or not valid_port(port):
         raise CompanionError("Invalid phone address.")
 
@@ -861,30 +762,21 @@ def pair_with_phone(tls_dir, store, ip, port=DEFAULT_PORT, token=None, code=None
             raise CompanionError("Phone did not present a TLS certificate.")
         actual_fp = cert_sha256_der(peer_der)
 
-        if token is not None:
-            send_ctrl(ssock, {
-                "type": "pair_request",
-                "v": 1,
-                "token": token,
-                "device_id": device_id,
-                "name": name,
-            })
-        else:
-            send_ctrl(ssock, {
-                "type": "pair_code",
-                "v": 1,
-                "code": code,
-                "device_id": device_id,
-                "name": name,
-            })
+        send_ctrl(ssock, {
+            "type": "pair_code",
+            "v": 1,
+            "code": code,
+            "device_id": device_id,
+            "name": name,
+        })
 
         reply = _recv_ctrl_until(
             ssock, time.monotonic() + timeout,
-            secrets_to_scrub=(token or code,),
+            secrets_to_scrub=(code,),
         )
         rtype = reply.get("type")
         if rtype == "error":
-            raise CompanionError(_safe_peer_error(reply, secrets_to_scrub=(token or code,)))
+            raise CompanionError(_safe_peer_error(reply, secrets_to_scrub=(code,)))
         if rtype != "pair_ok":
             raise CompanionError("Pairing failed: unexpected response from phone.")
 
@@ -1275,7 +1167,7 @@ class _ControlDispatcher:
         if not self._enabled:
             if not self._warned_unsupported:
                 self._warned_unsupported = True
-                self._emit("warn Live camera controls require an updated PhoneCam Companion app.")
+                self._emit("warn camera Live camera controls require an updated PhoneCam Companion app.")
             return
         fields = {k: v for k, v in msg.items() if k != "type"}
         if cmd_type in self._COALESCED:
@@ -1296,7 +1188,7 @@ class _ControlDispatcher:
             self._last_sent[cmd_type] = now
             self._recent_local[cmd_type] = now
         except CompanionError as exc:
-            self._emit(f"warn Ignored camera control: {exc}")
+            self._emit(f"warn camera Ignored camera control: {exc}")
 
     def flush(self, force=False):
         if not self._pending:
@@ -1612,26 +1504,371 @@ def _has_readable_data(stream):
         return False
 
 
+class _TsMuxer:
+    """Minimal single-program MPEG-TS muxer preserving exact 90 kHz video timestamps."""
+
+    VIDEO_PID = 256
+    PMT_PID = 4096
+    STREAM_H264 = 0x1B
+    STREAM_HEVC = 0x24
+
+    def __init__(self, stream, codec="h264"):
+        self._stream = stream
+        self._codec = "hevc" if codec == "hevc" else "h264"
+        self._stream_type = self.STREAM_HEVC if self._codec == "hevc" else self.STREAM_H264
+        self._cc_pat = 0
+        self._cc_pmt = 0
+        self._cc_video = 0
+        self._started = False
+        self._origin_pts_us = 0
+        self._pts_90k = 0
+        self._frame_count = 0
+        self._pending_config = b""
+        self._pat_pkt = self._build_psi(0x0000, self._build_pat())
+        self._pmt_pkt = self._build_psi(self.PMT_PID, self._build_pmt())
+
+    def _contains_vcl(self, data):
+        n = len(data)
+        pos = 0
+        while pos + 3 < n:
+            idx = data.find(b"\x00\x00\x01", pos)
+            if idx == -1 or idx + 3 >= n:
+                return False
+            hdr = data[idx + 3]
+            if self._codec == "hevc":
+                nal_type = (hdr >> 1) & 0x3F
+                if 0 <= nal_type <= 21:
+                    return True
+            else:
+                nal_type = hdr & 0x1F
+                if 1 <= nal_type <= 5:
+                    return True
+            pos = idx + 4
+        return False
+
+    @staticmethod
+    def _crc32_mpeg2(data):
+        crc = 0xFFFFFFFF
+        for byte in data:
+            crc ^= byte << 24
+            for _ in range(8):
+                if crc & 0x80000000:
+                    crc = ((crc << 1) ^ 0x04C11DB7) & 0xFFFFFFFF
+                else:
+                    crc = (crc << 1) & 0xFFFFFFFF
+        return crc
+
+    def _build_pat(self):
+        # program_number=1 -> PMT_PID
+        section = bytearray([
+            0x00,             # table_id (PAT)
+            0xB0, 0x0D,       # section_syntax_indicator + length (13)
+            0x00, 0x01,       # transport_stream_id
+            0xC1,             # version 0, current_next=1
+            0x00, 0x00,       # section_number, last_section_number
+            0x00, 0x01,       # program_number = 1
+            0xE0 | ((self.PMT_PID >> 8) & 0x1F), self.PMT_PID & 0xFF,
+        ])
+        crc = self._crc32_mpeg2(section)
+        section.extend(crc.to_bytes(4, "big"))
+        return bytes(section)
+
+    def _build_pmt(self):
+        section = bytearray([
+            0x02,             # table_id (PMT)
+            0xB0, 0x12,       # section_syntax_indicator + length (18)
+            0x00, 0x01,       # program_number = 1
+            0xC1,             # version 0, current_next=1
+            0x00, 0x00,       # section_number, last_section_number
+            0xE0 | ((self.VIDEO_PID >> 8) & 0x1F), self.VIDEO_PID & 0xFF,  # PCR PID
+            0xF0, 0x00,       # program_info_length = 0
+            self._stream_type,
+            0xE0 | ((self.VIDEO_PID >> 8) & 0x1F), self.VIDEO_PID & 0xFF,
+            0xF0, 0x00,       # ES_info_length = 0
+        ])
+        crc = self._crc32_mpeg2(section)
+        section.extend(crc.to_bytes(4, "big"))
+        return bytes(section)
+
+    def _build_psi(self, pid, section):
+        pkt = bytearray(b"\xFF" * 188)
+        pkt[0] = 0x47
+        pkt[1] = 0x40 | ((pid >> 8) & 0x1F)
+        pkt[2] = pid & 0xFF
+        pkt[3] = 0x10
+        pkt[4] = 0x00  # pointer_field
+        pkt[5:5 + len(section)] = section
+        return pkt
+
+    @staticmethod
+    def _encode_pts(pts_90k):
+        pts = pts_90k & 0x1FFFFFFFF
+        return bytes([
+            0x21 | (((pts >> 30) & 0x07) << 1),
+            (pts >> 22) & 0xFF,
+            0x01 | (((pts >> 15) & 0x7F) << 1),
+            (pts >> 7) & 0xFF,
+            0x01 | ((pts & 0x7F) << 1),
+        ])
+
+    @staticmethod
+    def _encode_pcr(pts_90k):
+        base = pts_90k & 0x1FFFFFFFF
+        return bytes([
+            (base >> 25) & 0xFF,
+            (base >> 17) & 0xFF,
+            (base >> 9) & 0xFF,
+            (base >> 1) & 0xFF,
+            ((base & 0x01) << 7) | 0x7E,
+            0x00,
+        ])
+
+    @property
+    def pts_90k(self):
+        return self._pts_90k
+
+    @property
+    def frame_count(self):
+        return self._frame_count
+
+    def write(self, data, pts_us, is_key=False):
+        if not data:
+            return
+        # Hold standalone parameter-set/config NAL units (SPS/PPS/VPS/SEI/AUD) until the
+        # next picture so every PES packet represents exactly one video frame.
+        if not self._contains_vcl(data):
+            self._pending_config += data
+            return
+        if self._pending_config:
+            data = self._pending_config + data
+            self._pending_config = b""
+        if not self._started:
+            self._started = True
+            self._origin_pts_us = int(pts_us)
+            self._pts_90k = 0
+        else:
+            # Origin-referenced conversion prevents cumulative rounding drift on long takes.
+            target_90k = ((int(pts_us) - self._origin_pts_us) * 90 + 500) // 1000
+            self._pts_90k = max(self._pts_90k + 1, target_90k)
+        self._frame_count += 1
+
+        # Emit PAT/PMT on first frame and every keyframe for clean random-access recovery.
+        if self._frame_count == 1 or is_key:
+            self._pat_pkt[3] = 0x10 | (self._cc_pat & 0x0F)
+            self._cc_pat = (self._cc_pat + 1) & 0x0F
+            self._pmt_pkt[3] = 0x10 | (self._cc_pmt & 0x0F)
+            self._cc_pmt = (self._cc_pmt + 1) & 0x0F
+            self._stream.write(self._pat_pkt)
+            self._stream.write(self._pmt_pkt)
+
+        # PES header with stream_id=0xE0, PTS only, unbounded length (0).
+        pes_hdr = b"\x00\x00\x01\xE0\x00\x00\x80\x80\x05" + self._encode_pts(self._pts_90k)
+        pes = pes_hdr + data
+        total = len(pes)
+        offset = 0
+        first = True
+        pcr_bytes = self._encode_pcr(self._pts_90k)
+        out = bytearray()
+
+        while offset < total:
+            rem = total - offset
+            if first:
+                # Always carry PCR on first packet of each access unit.
+                af_body = bytearray([0x50 if is_key else 0x10])
+                af_body.extend(pcr_bytes)
+                hdr_overhead = 4 + 1 + len(af_body)
+                max_payload = 188 - hdr_overhead
+                if rem < max_payload:
+                    pad = max_payload - rem
+                    af_body.extend(b"\xFF" * pad)
+                payload_len = min(rem, max_payload)
+                pkt = bytearray(188)
+                pkt[0] = 0x47
+                pkt[1] = 0x40 | ((self.VIDEO_PID >> 8) & 0x1F)
+                pkt[2] = self.VIDEO_PID & 0xFF
+                pkt[3] = 0x30 | (self._cc_video & 0x0F)
+                pkt[4] = len(af_body)
+                pkt[5:5 + len(af_body)] = af_body
+                start = 5 + len(af_body)
+                pkt[start:start + payload_len] = pes[offset:offset + payload_len]
+                first = False
+            elif rem < 184:
+                stuff_total = 184 - rem  # includes adaptation_field_length byte
+                pkt = bytearray(188)
+                pkt[0] = 0x47
+                pkt[1] = (self.VIDEO_PID >> 8) & 0x1F
+                pkt[2] = self.VIDEO_PID & 0xFF
+                pkt[3] = 0x30 | (self._cc_video & 0x0F)
+                pkt[4] = stuff_total - 1
+                if stuff_total >= 2:
+                    pkt[5] = 0x00
+                if stuff_total > 2:
+                    pkt[6:4 + stuff_total] = b"\xFF" * (stuff_total - 2)
+                pkt[4 + stuff_total:188] = pes[offset:total]
+                payload_len = rem
+            else:
+                pkt = bytearray(188)
+                pkt[0] = 0x47
+                pkt[1] = (self.VIDEO_PID >> 8) & 0x1F
+                pkt[2] = self.VIDEO_PID & 0xFF
+                pkt[3] = 0x10 | (self._cc_video & 0x0F)
+                pkt[4:188] = pes[offset:offset + 184]
+                payload_len = 184
+            self._cc_video = (self._cc_video + 1) & 0x0F
+            offset += payload_len
+            out.extend(pkt)
+
+        self._stream.write(out)
+
+
+# 1024-sample silent 48 kHz mono AAC-LC ADTS frame (11 bytes, verified via ffmpeg/ffprobe).
+_AAC_SILENCE_48K_MONO_ADTS = bytes.fromhex("fff14c40017ffc00002007")
+_AAC_FRAME_US = 1024 * 1_000_000 / 48_000.0  # 21333.333... us
+
+
+class _AudioGapWriter:
+    """Writes ADTS AAC frames while inserting silent frames across timestamp gaps.
+
+    Prevents audio drops or encoder backpressure stalls from collapsing the audio
+    timeline and causing permanent A/V desync against timestamped video.
+    """
+
+    MAX_FILL_FRAMES = 48_000 * 30 // 1024  # Cap single gap fill at 30 seconds.
+
+    def __init__(self, stream, sample_rate=48_000, frame_samples=1024):
+        self._stream = stream
+        self._frame_us = frame_samples * 1_000_000.0 / float(sample_rate)
+        self._started = False
+        self._origin_pts_us = 0
+        self.written_frames = 0
+        self.inserted_silence_frames = 0
+
+    def write(self, payload, pts_us):
+        if not payload:
+            return 0
+        pts = int(pts_us)
+        inserted = 0
+        if not self._started:
+            self._started = True
+            self._origin_pts_us = pts
+        else:
+            expected_pts = self._origin_pts_us + self.written_frames * self._frame_us
+            gap_us = pts - expected_pts
+            # Insert silence whenever audio falls >= 1.5 AAC frames behind capture clock.
+            if gap_us >= 1.5 * self._frame_us:
+                missing = int(round(gap_us / self._frame_us))
+                missing = min(missing, self.MAX_FILL_FRAMES)
+                if missing > 0:
+                    self._stream.write(_AAC_SILENCE_48K_MONO_ADTS * missing)
+                    self.written_frames += missing
+                    self.inserted_silence_frames += missing
+                    inserted = missing
+        self._stream.write(payload)
+        self.written_frames += 1
+        return inserted
+
+    @property
+    def inserted_silence_ms(self):
+        return int(round(self.inserted_silence_frames * self._frame_us / 1000.0))
+
+
+def _estimate_free_minutes(folder, bitrate_mbps):
+    try:
+        free_bytes = shutil.disk_usage(folder).free
+    except OSError:
+        return None, 0
+    bytes_per_sec = max(1, (float(bitrate_mbps) * 1_000_000.0 / 8.0) * 1.15 + 24_000.0)
+    return free_bytes / bytes_per_sec / 60.0, free_bytes
+
+
+def _recording_reserve_bytes(bitrate_mbps):
+    # Reserve at least 128 MiB or ~30 seconds of encoded video + mux overhead.
+    return max(128 * 1024**2, int(float(bitrate_mbps) * 1_000_000.0 / 8.0 * 30.0))
+
+
+def _write_recovery_metadata(tmp_dir, meta):
+    try:
+        _publish_atomic(tmp_dir, "session.json",
+                        json.dumps(meta, indent=2, sort_keys=True).encode("utf-8"))
+    except OSError:
+        pass
+
+
+def list_recovery_folders(output_dir=None):
+    """List interrupted Recovery-* folders with parsed session metadata."""
+    folder = Path(output_dir) if output_dir is not None else Path.home() / "Videos" / "PhoneCam"
+    if not folder.is_dir():
+        return []
+    found = []
+    for entry in sorted(folder.glob("Recovery-*")):
+        if not entry.is_dir():
+            continue
+        meta_path = entry / "session.json"
+        meta = {}
+        if meta_path.is_file():
+            try:
+                loaded = json.loads(meta_path.read_text(encoding="utf-8"))
+                if isinstance(loaded, dict):
+                    meta = loaded
+            except (OSError, ValueError):
+                pass
+        files = [p.name for p in sorted(entry.iterdir()) if p.is_file()]
+        found.append({
+            "path": str(entry),
+            "name": entry.name,
+            "files": files,
+            "meta": meta,
+        })
+    return found
+
+
+def _read_exact_into(stream, buf):
+    view = memoryview(buf)
+    total = len(buf)
+    pos = 0
+    while pos < total:
+        n = stream.readinto(view[pos:])
+        if not n:
+            return False
+        pos += n
+    return True
+
+
 def _preview_reader(stdout, frame_bytes, session_dir, stop_flag, max_fps=30.0):
     seq = 0
     last_publish = 0.0
     # Allow ~10% jitter at 30 fps so 30 fps streams never halve to 15 fps.
     min_interval = (0.9 / max_fps) if max_fps and max_fps > 0 else 0.0
+    # Reuse a single buffer instead of allocating a fresh frame copy per read.
+    buf = bytearray(frame_bytes)
+    use_readinto = hasattr(stdout, "readinto")
     try:
         while not stop_flag.is_set():
-            frame = _read_exact_stream(stdout, frame_bytes)
-            if frame is None:
-                break
-            latest = frame
-            eof = False
-            for _ in range(8):
-                if stop_flag.is_set() or not _has_readable_data(stdout):
+            if use_readinto:
+                if not _read_exact_into(stdout, buf):
                     break
-                newer = _read_exact_stream(stdout, frame_bytes)
-                if newer is None:
-                    eof = True
+                latest = buf
+                eof = False
+                for _ in range(8):
+                    if stop_flag.is_set() or not _has_readable_data(stdout):
+                        break
+                    if not _read_exact_into(stdout, buf):
+                        eof = True
+                        break
+            else:
+                frame = _read_exact_stream(stdout, frame_bytes)
+                if frame is None:
                     break
-                latest = newer
+                latest = frame
+                eof = False
+                for _ in range(8):
+                    if stop_flag.is_set() or not _has_readable_data(stdout):
+                        break
+                    newer = _read_exact_stream(stdout, frame_bytes)
+                    if newer is None:
+                        eof = True
+                        break
+                    latest = newer
             now = time.monotonic()
             if min_interval <= 0.0 or last_publish == 0.0 or (now - last_publish) >= min_interval:
                 if _publish_atomic(session_dir, "frame", latest):
@@ -1738,16 +1975,18 @@ def _read_peak_file(session_dir):
 
 def _finalize_video_mp4(folder, video_path, audio_path, wav_path, fps, elapsed,
                         av_offset_ms=0, align_audio=False, video_frames=0,
-                        video_duration=None, codec="hevc", expected=None):
-    """Stream-copy timestamped WebRTC video or raw TCP HEVC to an atomic MP4."""
+                        video_duration=None, codec="hevc", expected=None,
+                        mic_lead_ms=None):
+    """Stream-copy timestamped WebRTC/TCP TS video or raw HEVC/H.264 to an atomic MP4."""
     import capture
     pending = Path(video_path).parent / "output.mp4"
     cmd = ["ffmpeg", "-nostdin", "-loglevel", "error", "-y"]
     if video_path.suffix == ".ts":
-        # Preserve the 90 kHz RTP timestamps, including variable frame rate and loss.
+        # Preserve the 90 kHz timestamps, including variable frame rate and gaps.
         cmd += ["-f", "mpegts", "-i", str(video_path)]
     else:
-        cmd += ["-fflags", "+genpts", "-r", str(fps), "-f", "hevc", "-i", str(video_path)]
+        raw_fmt = "hevc" if codec == "hevc" else "h264"
+        cmd += ["-fflags", "+genpts", "-r", str(fps), "-f", raw_fmt, "-i", str(video_path)]
     audio = wav_path or audio_path
     if audio is None:
         raise CompanionError("No audio source available. Source files retained.")
@@ -1764,10 +2003,14 @@ def _finalize_video_mp4(folder, video_path, audio_path, wav_path, fps, elapsed,
         if not 0 < target_dur <= elapsed + 2.5:
             raise CompanionError("Invalid video duration. Source files retained.")
         if wav_path:
-            # The local microphone starts before video and stops with it.
-            _, mic_duration = capture.probe(wav_path)
-            av_offset_ms = -max(0, round((mic_duration - target_dur) * 1000))
-        offset_ms = max(-3000, min(3000, int(av_offset_ms)))
+            if mic_lead_ms is not None:
+                # Use measured monotonic start offset between mic capture and first video frame.
+                av_offset_ms = -max(0, int(mic_lead_ms))
+            else:
+                # Fallback for legacy recovery files without monotonic start metadata.
+                _, mic_duration = capture.probe(wav_path)
+                av_offset_ms = -max(0, round((mic_duration - target_dur) * 1000))
+        offset_ms = max(-5000, min(5000, int(av_offset_ms)))
         parts = []
         if offset_ms > 0:
             parts.append(f"adelay={offset_ms}:all=1")
@@ -1868,6 +2111,31 @@ def _send_webrtc_stdin(proc, obj):
         return False
 
 
+def _drain_stop_ack(ssock, timeout=2.0):
+    """Drain phone replies after sending `stop` so fallback never consumes a stale ack."""
+    deadline = time.monotonic() + timeout
+    while True:
+        rem = deadline - time.monotonic()
+        if rem <= 0:
+            return False
+        try:
+            if ssock.pending() == 0:
+                readable, _, _ = select.select([ssock], [], [], min(0.1, rem))
+                if not readable:
+                    continue
+            ssock.settimeout(max(0.2, min(rem, 1.0)))
+            msg_type, _pts, payload = recv_frame(ssock)
+        except (EOFError, TimeoutError, ssl.SSLError, OSError, CompanionError):
+            return False
+        if msg_type == MSG_CTRL:
+            try:
+                ctrl = parse_ctrl(payload)
+            except CompanionError:
+                return False
+            if ctrl.get("type") in ("stopped", "error"):
+                return True
+
+
 def _report_webrtc_stats(emit, stats):
     kbps = stats.get("bitrate_kbps", 0)
     if kbps <= 0:
@@ -1949,7 +2217,12 @@ def _run_webrtc_session(
     recording_began = None
     recording_elapsed = 0.0
     stopped_cleanly = False
+    stop_reason = None
     last_kf_req = 0.0
+    mic_start_mono = None
+    video_start_mono = None
+    last_video_count = 0
+    last_media_progress = None
 
     def _read_stdout():
         try:
@@ -2043,33 +2316,38 @@ def _run_webrtc_session(
         if (ans_w, ans_h) != (width, height):
             try:
                 send_ctrl(ssock, {"type": "stop"})
+                _drain_stop_ack(ssock)
             except OSError:
                 pass
             raise CompanionError("Unexpected video format from phone.")
         if send_audio and not answer.get("audio", False):
             try:
                 send_ctrl(ssock, {"type": "stop"})
+                _drain_stop_ack(ssock)
             except OSError:
                 pass
             raise CompanionError("Phone microphone unavailable.")
 
         # 4. Feed answer to helper and wait up to 5 s for ICE connection / ready.
-        if not _send_webrtc_stdin(proc, {"type": "answer", "sdp": answer["sdp"]}):
+        def _abort_unconnected():
+            drained = False
             try:
                 send_ctrl(ssock, {"type": "stop"})
+                drained = _drain_stop_ack(ssock, timeout=2.0)
             except OSError:
-                pass
+                drained = False
+            if not drained:
+                return False, {"needs_reconnect": True}
             return False, None
+
+        if not _send_webrtc_stdin(proc, {"type": "answer", "sdp": answer["sdp"]}):
+            return _abort_unconnected()
 
         ice_deadline = time.monotonic() + 5.0
         while not connected:
             now = time.monotonic()
             if now >= ice_deadline:
-                try:
-                    send_ctrl(ssock, {"type": "stop"})
-                except OSError:
-                    pass
-                return False, None
+                return _abort_unconnected()
             if now - last_sent >= heartbeat_interval:
                 send_frame(ssock, MSG_HEARTBEAT)
                 last_sent = now
@@ -2078,11 +2356,7 @@ def _run_webrtc_session(
             except queue.Empty:
                 continue
             if msg is None:
-                try:
-                    send_ctrl(ssock, {"type": "stop"})
-                except OSError:
-                    pass
-                return False, None
+                return _abort_unconnected()
             mtype = msg.get("type")
             if mtype == "ready":
                 if msg.get("codec_video") in ("hevc", "h264"):
@@ -2093,27 +2367,22 @@ def _run_webrtc_session(
                 if st in ("connected", "completed"):
                     connected = True
                 elif st == "failed":
-                    try:
-                        send_ctrl(ssock, {"type": "stop"})
-                    except OSError:
-                        pass
-                    return False, None
+                    return _abort_unconnected()
             elif mtype == "error":
-                try:
-                    send_ctrl(ssock, {"type": "stop"})
-                except OSError:
-                    pass
-                return False, None
+                return _abort_unconnected()
 
         # 5. WebRTC connected! Start laptop mic capture if requested.
         if wav_path is not None:
             import capture
+            mic_start_mono = time.monotonic()
             laptop_proc = sp.Popen(capture.laptop_command(wav_path, False),
                                    stdin=sp.DEVNULL, stdout=sp.DEVNULL)
 
         metering = (mode == "record") or (monitor != "off")
         recording_began = time.monotonic()
         last_recv = recording_began
+        last_media_progress = recording_began
+        first_video_deadline = recording_began + stall_timeout
         last_sent = recording_began
         last_sec = -1
         last_level_report = 0.0
@@ -2151,13 +2420,27 @@ def _run_webrtc_session(
                         ice_failed = True
                     break
                 htype = hmsg.get("type")
-                if htype == "stats":
-                    for key in ("fps", "bitrate_kbps", "dropped", "nacks", "plis", "packets_lost", "codec_video"):
+                if htype == "warn":
+                    emit(f"warn {hmsg.get('component', 'stream')} {hmsg.get('message', '')}".strip())
+                elif htype == "stats":
+                    for key in ("fps", "bitrate_kbps", "dropped", "preview_dropped", "vcam_dropped",
+                                "vcam_failed", "video_frames", "audio_frames",
+                                "nacks", "plis", "packets_lost", "codec_video"):
                         if key in hmsg:
                             latest_stats[key] = hmsg[key]
                     if hmsg.get("codec_video") in ("hevc", "h264"):
                         codec_video = hmsg["codec_video"]
                     latest_stats["transport"] = "webrtc"
+                    vf_now = hmsg.get("video_frames")
+                    if isinstance(vf_now, int) and vf_now > last_video_count:
+                        if video_start_mono is None:
+                            video_start_mono = now
+                        last_video_count = vf_now
+                        last_media_progress = now
+                    elif vf_now is None and (hmsg.get("fps", 0) or 0) > 0:
+                        if video_start_mono is None:
+                            video_start_mono = now
+                        last_media_progress = now
                     if session_dir:
                         _publish_atomic(
                             session_dir, "stats",
@@ -2196,16 +2479,22 @@ def _run_webrtc_session(
                             ctrl_dispatcher.submit(c)
                 if should_stop:
                     stop_requested = True
-                    stopped_cleanly = True
-                    drain_deadline = now + 1.5
+                    drain_deadline = now + 2.0
                     try:
                         send_ctrl(ssock, {"type": "stop"})
                     except (ssl.SSLError, OSError):
+                        stop_reason = "disconnect_during_stop"
                         break
-                    break
 
             if stop_requested and now >= drain_deadline:
+                stop_reason = "drain_timeout"
                 break
+
+            if not stop_requested and last_video_count == 0 and now >= first_video_deadline:
+                raise CompanionError("Connection timed out waiting for first video frame.")
+
+            if not stop_requested and last_video_count > 0 and now - last_media_progress >= stall_timeout:
+                raise CompanionError("Video stalled: no frames received.")
 
             if not stop_requested and now - last_recv >= stall_timeout:
                 raise CompanionError("Connection timed out: no frames or heartbeat received.")
@@ -2219,6 +2508,8 @@ def _run_webrtc_session(
 
             if ssock.pending() == 0:
                 wait_limit = ctrl_dispatcher.next_wait(0.065 if metering else 0.1)
+                if stop_requested:
+                    wait_limit = min(wait_limit, max(0.01, drain_deadline - now))
                 fds = [ssock]
                 if stdin_reader is not None and not stop_requested:
                     fds.append(0)
@@ -2231,12 +2522,12 @@ def _run_webrtc_session(
                         ctrl_dispatcher.submit(c)
                     if should_stop:
                         stop_requested = True
-                        stopped_cleanly = True
+                        drain_deadline = time.monotonic() + 2.0
                         try:
                             send_ctrl(ssock, {"type": "stop"})
                         except (ssl.SSLError, OSError):
-                            pass
-                        break
+                            stop_reason = "disconnect_during_stop"
+                            break
                     if ssock not in readable:
                         continue
 
@@ -2245,10 +2536,12 @@ def _run_webrtc_session(
                 msg_type, _pts, payload = recv_frame(ssock)
             except EOFError:
                 if stop_requested:
+                    stop_reason = "eof_before_ack"
                     break
                 raise CompanionError("Phone disconnected unexpectedly.") from None
             except (TimeoutError, ssl.SSLError, OSError):
                 if stop_requested:
+                    stop_reason = "drain_timeout"
                     break
                 raise CompanionError("Connection timed out: no frames or heartbeat received.") from None
 
@@ -2279,10 +2572,16 @@ def _run_webrtc_session(
                         )
                 elif ctype == "stopped":
                     reason = ctrl.get("reason", "requested")
-                    if stop_requested or reason in ("requested", "user_stopped"):
+                    stop_reason = reason
+                    if reason in ("requested", "user_stopped"):
                         stopped_cleanly = True
                     break
                 elif ctype == "error":
+                    stop_reason = ctrl.get("code", "error")
+                    if stop_requested:
+                        stopped_cleanly = False
+                        emit(f"warn stream {_safe_peer_error(ctrl)}")
+                        break
                     raise CompanionError(_safe_peer_error(ctrl))
 
         recording_elapsed = time.monotonic() - recording_began
@@ -2299,8 +2598,13 @@ def _run_webrtc_session(
                 done_msg = msg
                 break
 
+        mic_lead_ms = None
+        if mic_start_mono is not None and video_start_mono is not None:
+            mic_lead_ms = max(0, round((video_start_mono - mic_start_mono) * 1000))
+
         result = {
             "stopped": stopped_cleanly,
+            "stop_reason": stop_reason,
             "elapsed": recording_elapsed,
             "video_frames": (done_msg or {}).get("video_frames", 0),
             "audio_frames": (done_msg or {}).get("audio_frames", 0),
@@ -2308,6 +2612,7 @@ def _run_webrtc_session(
             "effective_fps": (done_msg or {}).get("effective_fps", fps),
             "video_duration": (done_msg or {}).get("video_duration"),
             "codec_video": (done_msg or {}).get("codec_video", codec_video),
+            "mic_lead_ms": mic_lead_ms,
             "stats": dict(latest_stats),
             "transport": "webrtc",
         }
@@ -2487,12 +2792,20 @@ def run_session(
 
     tmp_dir = None
     h264_path = None
+    ts_path = None
     aac_path = None
     wav_path = None
     raw_mkv = None
     h264_file = None
+    ts_file = None
+    ts_muxer = None
     aac_file = None
+    aac_gap_writer = None
     laptop_proc = None
+    local_parec_proc = None
+    local_pacat_proc = None
+    local_monitor_thread = None
+    local_peak_state = {"value": 0, "samples": 0}
     video_proc = None
     video_feeder = None
     video_reader = None
@@ -2507,26 +2820,35 @@ def run_session(
     peak_state = {"value": 0}
     video_frames = 0
     audio_frames = 0
+    video_bytes_window = 0
+    video_frames_window = 0
     first_video_pts = None
     last_video_pts = None
     first_audio_pts = None
     last_audio_pts = None
     stopped_cleanly = False
+    stop_reason = None
     recording_began = None
     recording_elapsed = 0.0
+    video_start_mono = None
+    mic_start_mono = None
+    active_codec = "h264"
     fps = 30
     folder = None
     started_label = "testing" if mode == "test" else mode
     completed_streaming = False
     latest_stats = {}
+    reconnected_for_fallback = False
 
     try:
         if mode == "record":
             folder = Path(output_dir) if output_dir is not None else Path.home() / "Videos" / "PhoneCam"
             folder.mkdir(parents=True, exist_ok=True)
-            if shutil.disk_usage(folder).free < 128 * 1024**2:
+            reserve_bytes = _recording_reserve_bytes(bitrate)
+            if shutil.disk_usage(folder).free < reserve_bytes:
                 raise CompanionError("Low disk space. Free space before recording.")
             tmp_dir = Path(tempfile.mkdtemp(prefix=time.strftime("Recovery-%Y%m%d-%H%M%S-"), dir=folder))
+            ts_path = tmp_dir / "video.ts"
             h264_path = tmp_dir / "video.h264"
             aac_path = tmp_dir / "audio.aac" if mic == "phone" else None
             wav_path = tmp_dir / "mic.wav" if mic == "laptop" else None
@@ -2556,7 +2878,7 @@ def run_session(
                 watch_stdin=watch_stdin,
                 stall_timeout=stall_timeout,
                 heartbeat_interval=heartbeat_interval,
-                h264_path=tmp_dir / "video.ts" if mode == "record" else None,
+                h264_path=ts_path if mode == "record" else None,
                 opus_path=opus_path,
                 wav_path=wav_path,
                 v4l2_device=v4l2_device,
@@ -2564,6 +2886,7 @@ def run_session(
             )
             if rtc_ran:
                 stopped_cleanly = rtc_res["stopped"]
+                stop_reason = rtc_res.get("stop_reason")
                 video_frames = rtc_res["video_frames"]
                 audio_frames = rtc_res["audio_frames"]
                 recording_elapsed = rtc_res["elapsed"]
@@ -2579,11 +2902,29 @@ def run_session(
                     expected = SHAPES[quality]
                     if rotation in ("90", "270"):
                         expected = expected[::-1]
+                    _write_recovery_metadata(tmp_dir, {
+                        "codec": rtc_res["codec_video"],
+                        "video_file": video_path.name,
+                        "audio_file": opus_path.name if opus_path else (wav_path.name if wav_path else None),
+                        "width": expected[0],
+                        "height": expected[1],
+                        "fps": fps,
+                        "mic": mic,
+                        "rotation": int(rotation),
+                        "transport": "webrtc",
+                        "video_frames": video_frames,
+                        "audio_frames": audio_frames,
+                        "partial": not stopped_cleanly,
+                        "stop_reason": stop_reason,
+                        "mic_lead_ms": rtc_res.get("mic_lead_ms"),
+                        "created_at": time.strftime("%Y-%m-%dT%H:%M:%S"),
+                    })
                     final = _finalize_video_mp4(
                         folder, video_path, opus_path, wav_path, fps, recording_elapsed,
                         av_offset_ms=rtc_res["av_offset_ms"], align_audio=True,
                         video_frames=video_frames, video_duration=rtc_res["video_duration"],
                         codec=rtc_res["codec_video"], expected=expected,
+                        mic_lead_ms=rtc_res.get("mic_lead_ms"),
                     )
                     shutil.rmtree(tmp_dir, ignore_errors=True)
                     tmp_dir = None
@@ -2591,6 +2932,7 @@ def run_session(
                     return {
                         "final": final,
                         "partial": not stopped_cleanly,
+                        "stop_reason": stop_reason,
                         "video_frames": video_frames,
                         "audio_frames": audio_frames,
                         "elapsed": recording_elapsed,
@@ -2599,6 +2941,7 @@ def run_session(
                     }
                 return {
                     "stopped": stopped_cleanly,
+                    "stop_reason": stop_reason,
                     "video_frames": video_frames,
                     "audio_frames": audio_frames,
                     "elapsed": recording_elapsed,
@@ -2607,7 +2950,17 @@ def run_session(
                 }
             if transport_pref == "webrtc":
                 raise CompanionError("WebRTC failed to connect.")
-            # Otherwise fall back transparently to tuned TCP streaming.
+            # If the aborted WebRTC attempt couldn't drain its stopped ack, reconnect cleanly
+            # with the same pinned phone before retrying over TCP.
+            if isinstance(rtc_res, dict) and rtc_res.get("needs_reconnect") and preconnected is None:
+                try:
+                    ssock.close()
+                except OSError:
+                    pass
+                ssock, _record, hello = _connect_candidate(
+                    tls_dir, active_store, endpoint, device_id, connect_timeout,
+                )
+                reconnected_for_fallback = True
 
         send_ctrl(ssock, {
             "type": "start",
@@ -2689,14 +3042,73 @@ def run_session(
             raise CompanionError("Phone microphone unavailable.")
 
         # Open recording files and child pipelines
-        if h264_path is not None:
-            h264_file = h264_path.open("wb")
+        if ts_path is not None:
+            ts_file = ts_path.open("wb")
+            ts_muxer = _TsMuxer(ts_file, codec=active_codec)
+            _write_recovery_metadata(tmp_dir, {
+                "codec": active_codec,
+                "video_file": ts_path.name,
+                "audio_file": aac_path.name if aac_path else (wav_path.name if wav_path else None),
+                "width": width,
+                "height": height,
+                "fps": fps,
+                "mic": mic,
+                "rotation": int(rotation),
+                "transport": "tcp",
+                "session_id": started.get("session_id"),
+                "status": "recording",
+                "created_at": time.strftime("%Y-%m-%dT%H:%M:%S"),
+            })
         if aac_path is not None:
             aac_file = aac_path.open("wb")
+            aac_gap_writer = _AudioGapWriter(aac_file) if mode == "record" else None
         if wav_path is not None:
             import capture
+            mic_start_mono = time.monotonic()
             laptop_proc = sp.Popen(capture.laptop_command(wav_path, False),
                                    stdin=sp.DEVNULL, stdout=sp.DEVNULL)
+        elif mode == "preview" and mic == "laptop" and monitor != "off":
+            # Reuse PulseAudio local mic monitor for Companion preview sessions.
+            import capture
+            fmt = ["--raw", "--rate=48000", "--channels=1", "--format=s16le",
+                   "--latency-msec=40", "--client-name=PhoneCam"]
+            try:
+                local_parec_proc = sp.Popen(
+                    ["parec", "-d", capture.laptop_source(), *fmt],
+                    stdin=sp.DEVNULL, stdout=sp.PIPE,
+                )
+                if monitor == "listen":
+                    local_pacat_proc = sp.Popen(["pacat", *fmt], stdin=sp.PIPE, bufsize=0)
+            except (OSError, capture.CaptureError) as exc:
+                emit(f"warn mic {exc}")
+            else:
+                def _local_mic_loop():
+                    try:
+                        while not bg_stop.is_set() and local_parec_proc.poll() is None:
+                            chunk = local_parec_proc.stdout.read(3840)
+                            if not chunk:
+                                break
+                            usable = len(chunk) - (len(chunk) % 2)
+                            if usable > 0:
+                                local_peak_state["samples"] += usable // 2
+                                peak = max((abs(s) for s in memoryview(chunk[:usable]).cast("h")), default=0)
+                                if peak > local_peak_state["value"]:
+                                    local_peak_state["value"] = peak
+                                if session_dir:
+                                    _publish_atomic(session_dir, "peak", str(peak).encode("ascii"))
+                            if local_pacat_proc is not None and local_pacat_proc.stdin is not None:
+                                try:
+                                    local_pacat_proc.stdin.write(chunk)
+                                except (BrokenPipeError, OSError, ValueError):
+                                    pass
+                    finally:
+                        try:
+                            local_parec_proc.stdout.close()
+                        except OSError:
+                            pass
+
+                local_monitor_thread = threading.Thread(target=_local_mic_loop, daemon=True)
+                local_monitor_thread.start()
 
         _last_kf_req = [0.0]
 
@@ -2713,8 +3125,19 @@ def run_session(
                 pass
 
         if mode != "test" and view == "embedded" and session_dir:
+            preview_scale = 1.0
+            raw_scale = os.environ.get("PHONECAM_PREVIEW_SCALE", "").strip()
+            if raw_scale:
+                try:
+                    val = float(raw_scale)
+                    if 0.25 <= val <= 1.0:
+                        preview_scale = val
+                except ValueError:
+                    pass
+            prev_w = max(2, (int(width * preview_scale) // 2) * 2)
+            prev_h = max(2, (int(height * preview_scale) // 2) * 2)
             video_proc = sp.Popen(
-                build_preview_ffmpeg_cmd(codec=active_codec, width=width, height=height),
+                build_preview_ffmpeg_cmd(codec=active_codec, width=prev_w, height=prev_h),
                 stdin=sp.PIPE, stdout=sp.PIPE, stderr=sp.DEVNULL, bufsize=0,
             )
             video_feeder = _PreviewVideoFeeder(video_proc.stdin, maxsize=3,
@@ -2722,7 +3145,7 @@ def run_session(
                                                codec=active_codec)
             video_reader = threading.Thread(
                 target=_preview_reader,
-                args=(video_proc.stdout, width * height * 4, session_dir, bg_stop),
+                args=(video_proc.stdout, prev_w * prev_h * 4, session_dir, bg_stop),
                 daemon=True,
             )
             video_reader.start()
@@ -2774,13 +3197,24 @@ def run_session(
         # Main streaming loop
         recording_began = time.monotonic()
         last_recv = recording_began
+        last_video_recv = recording_began
+        last_audio_recv = recording_began
+        first_video_deadline = recording_began + stall_timeout
         last_sent = recording_began
+        last_stats_report = recording_began
+        last_disk_check = recording_began
         last_sec = -1
         last_level_report = 0.0
         stop_requested = False
         drain_deadline = None
         stdin_reader = _StdinCommandReader(0) if watch_stdin else None
         ctrl_dispatcher = _ControlDispatcher(ssock, phone_supports_controls, emit, session_dir=session_dir)
+        warned_preview_fail = False
+        warned_vcam_fail = False
+        warned_low_disk = False
+        reserve_bytes = _recording_reserve_bytes(bitrate) if mode == "record" else 0
+        latest_stats["transport"] = "tcp"
+        latest_stats["codec_video"] = active_codec
 
         while True:
             now = time.monotonic()
@@ -2792,9 +3226,17 @@ def run_session(
                 last_sec = elapsed_i
 
             if metering and now - last_level_report >= 0.065:
-                peak_val = (_laptop_mic_level(wav_path) if wav_path is not None
-                            else peak_state["value"])
-                emit(f"level {60 + _level_db(peak_val)}")
+                if wav_path is not None:
+                    peak_val = _laptop_mic_level(wav_path)
+                    emit(f"level {60 + _level_db(peak_val)}")
+                elif mode == "preview" and mic == "laptop":
+                    if local_peak_state["samples"] > 0:
+                        peak_val = local_peak_state["value"]
+                        local_peak_state["value"] = 0
+                        emit(f"level {60 + _level_db(peak_val)}")
+                else:
+                    peak_val = peak_state["value"]
+                    emit(f"level {60 + _level_db(peak_val)}")
                 last_level_report = now
 
             if mode == "test" and not stop_requested and elapsed_f >= 12.0:
@@ -2802,6 +3244,57 @@ def run_session(
 
             if laptop_proc is not None and laptop_proc.poll() is not None:
                 raise CompanionError("Laptop mic stopped. Check Sound settings.")
+
+            # Report independent preview / virtual webcam failures without killing recording.
+            if not warned_preview_fail and video_proc is not None and video_proc.poll() is not None:
+                warned_preview_fail = True
+                emit("warn preview Preview decoder stopped.")
+            if not warned_vcam_fail and vcam_proc is not None and vcam_proc.poll() is not None:
+                warned_vcam_fail = True
+                latest_stats["vcam_failed"] = True
+                emit("warn vcam Virtual camera output stopped.")
+
+            # Continuous disk-space monitoring during recording.
+            if mode == "record" and folder is not None and not stop_requested and (now - last_disk_check) >= 2.0:
+                last_disk_check = now
+                obs_mbps = (latest_stats.get("bitrate_kbps", 0) / 1000.0) or float(bitrate)
+                free_min, free_bytes = _estimate_free_minutes(folder, obs_mbps)
+                if free_bytes < reserve_bytes:
+                    stop_requested = True
+                    stop_reason = "disk_low"
+                    drain_deadline = now + 2.0
+                    emit("warn disk Low disk space; stopping recording safely.")
+                    try:
+                        send_ctrl(ssock, {"type": "stop"})
+                    except (ssl.SSLError, OSError):
+                        break
+                elif free_min is not None and free_min < 2.0 and not warned_low_disk:
+                    warned_low_disk = True
+                    emit(f"warn disk Low disk space (~{free_min:.1f} min remaining).")
+
+            # Publish 1 Hz TCP link statistics alongside phone telemetry.
+            if mode != "test" and (now - last_stats_report) >= 1.0:
+                dt = max(0.05, now - last_stats_report)
+                recv_fps = round(video_frames_window / dt, 1)
+                kbps = int(round(video_bytes_window * 8.0 / dt / 1000.0))
+                video_frames_window = 0
+                video_bytes_window = 0
+                last_stats_report = now
+                latest_stats["received_fps"] = recv_fps
+                latest_stats["fps"] = recv_fps
+                latest_stats["bitrate_kbps"] = kbps
+                latest_stats["last_frame_age_ms"] = int((now - last_video_recv) * 1000) if video_frames > 0 else None
+                if session_dir:
+                    _publish_atomic(
+                        session_dir, "stats",
+                        json.dumps(latest_stats, separators=(",", ":"), sort_keys=True).encode("utf-8"),
+                    )
+                if kbps > 0:
+                    rtt = latest_stats.get("rtt_ms")
+                    rtt_label = "RTT pending" if rtt is None else f"{rtt} ms RTT"
+                    drops = latest_stats.get("dropped", 0)
+                    emit(f"link {kbps / 1000:.1f} Mbps  ·  {recv_fps:.0f} fps"
+                         f"  ·  {rtt_label}  ·  {drops} drop")
 
             if not stop_requested:
                 should_stop = False
@@ -2815,15 +3308,23 @@ def run_session(
                             ctrl_dispatcher.submit(c)
                 if should_stop:
                     stop_requested = True
-                    stopped_cleanly = True
-                    drain_deadline = now + 1.5
+                    drain_deadline = now + (3.5 if mode == "record" else 2.0)
                     try:
                         send_ctrl(ssock, {"type": "stop"})
                     except (ssl.SSLError, OSError):
+                        stop_reason = "disconnect_during_stop"
                         break
 
             if stop_requested and now >= drain_deadline:
+                stop_reason = stop_reason or "drain_timeout"
                 break
+
+            # Separate media watchdog: heartbeats never mask a dead camera.
+            if not stop_requested and mode != "test":
+                if video_frames == 0 and now >= first_video_deadline:
+                    raise CompanionError("Connection timed out waiting for first video frame.")
+                if video_frames > 0 and now - last_video_recv >= stall_timeout:
+                    raise CompanionError("Video stalled: no frames received.")
 
             if not stop_requested and now - last_recv >= stall_timeout:
                 raise CompanionError(
@@ -2853,11 +3354,11 @@ def run_session(
                         ctrl_dispatcher.submit(c)
                     if should_stop:
                         stop_requested = True
-                        stopped_cleanly = True
-                        drain_deadline = time.monotonic() + 1.5
+                        drain_deadline = time.monotonic() + (3.5 if mode == "record" else 2.0)
                         try:
                             send_ctrl(ssock, {"type": "stop"})
                         except (ssl.SSLError, OSError):
+                            stop_reason = "disconnect_during_stop"
                             break
                     if ssock not in readable:
                         continue
@@ -2868,13 +3369,16 @@ def run_session(
                 msg_type, pts_us, payload = recv_frame(ssock)
             except EOFError:
                 if stop_requested:
+                    stop_reason = stop_reason or "eof_before_ack"
                     break
                 if mode == "test" and audio_frames > 0:
                     stopped_cleanly = True
+                    stop_reason = "requested"
                     break
                 raise CompanionError("Phone disconnected unexpectedly.") from None
             except (TimeoutError, ssl.SSLError, OSError):
                 if stop_requested:
+                    stop_reason = stop_reason or "drain_timeout"
                     break
                 raise CompanionError(
                     "Connection timed out: no frames or heartbeat received."
@@ -2885,21 +3389,29 @@ def run_session(
                 continue
             if msg_type == MSG_VIDEO:
                 video_frames += 1
+                video_frames_window += 1
+                video_bytes_window += len(payload)
+                last_video_recv = last_recv
+                if video_start_mono is None:
+                    video_start_mono = last_recv
                 if first_video_pts is None:
                     first_video_pts = pts_us
                 last_video_pts = pts_us
-                if h264_file is not None:
-                    h264_file.write(payload)
+                if ts_muxer is not None:
+                    ts_muxer.write(payload, pts_us, is_key=is_video_keyframe(payload, active_codec))
                 if video_feeder is not None:
                     video_feeder.put(payload)
                 if vcam_feeder is not None:
                     vcam_feeder.put(payload)
             elif msg_type == MSG_AUDIO:
                 audio_frames += 1
+                last_audio_recv = last_recv
                 if first_audio_pts is None:
                     first_audio_pts = pts_us
                 last_audio_pts = pts_us
-                if aac_file is not None:
+                if aac_gap_writer is not None:
+                    aac_gap_writer.write(payload, pts_us)
+                elif aac_file is not None:
                     aac_file.write(payload)
                 if audio_feeder is not None:
                     audio_feeder.put(payload)
@@ -2909,6 +3421,8 @@ def run_session(
                 if ctype == "stats":
                     parsed_stats = _parse_stats_ctrl(ctrl)
                     if parsed_stats:
+                        if "fps" in parsed_stats:
+                            parsed_stats["capture_fps"] = parsed_stats.pop("fps")
                         latest_stats.update(parsed_stats)
                         if session_dir:
                             _publish_atomic(
@@ -2925,10 +3439,21 @@ def run_session(
                         )
                 elif ctype == "stopped":
                     reason = ctrl.get("reason", "requested")
-                    if stop_requested or reason in ("requested", "user_stopped"):
+                    stop_reason = reason
+                    drained_ok = ctrl.get("drained", True) is not False
+                    if reason in ("requested", "user_stopped") and drained_ok:
                         stopped_cleanly = True
+                    else:
+                        stopped_cleanly = False
+                        if reason not in ("requested", "user_stopped"):
+                            emit(f"warn stream Phone stopped: {reason}")
                     break
                 elif ctype == "error":
+                    stop_reason = ctrl.get("code", "error")
+                    if stop_requested:
+                        stopped_cleanly = False
+                        emit(f"warn stream {_safe_peer_error(ctrl)}")
+                        break
                     raise CompanionError(_safe_peer_error(ctrl))
 
         recording_elapsed = time.monotonic() - recording_began
@@ -2939,6 +3464,12 @@ def run_session(
             ssock.close()
         except OSError:
             pass
+        if ts_file is not None:
+            try:
+                ts_file.flush()
+                ts_file.close()
+            except OSError:
+                pass
         if h264_file is not None:
             try:
                 h264_file.flush()
@@ -2952,6 +3483,10 @@ def run_session(
             except OSError:
                 pass
         _stop_proc(laptop_proc, signal.SIGINT, timeout=6.0)
+        _stop_proc(local_parec_proc, signal.SIGTERM, timeout=2.0)
+        _stop_proc(local_pacat_proc, signal.SIGTERM, timeout=2.0)
+        if local_monitor_thread is not None:
+            local_monitor_thread.join(timeout=1.0)
         if video_feeder is not None:
             video_feeder.close(timeout=2.0)
         if video_proc is not None:
@@ -2974,17 +3509,19 @@ def run_session(
             _stop_proc(player_proc, signal.SIGTERM, timeout=2.0)
         if tmp_dir is not None and not completed_streaming:
             has_video = any(path and path.exists() and path.stat().st_size > 0
-                            for path in (h264_path, tmp_dir / "video.ts"))
+                            for path in (h264_path, ts_path))
             if mode != "record" or not has_video:
                 shutil.rmtree(tmp_dir, ignore_errors=True)
 
     if mode == "preview":
         return {
             "stopped": stopped_cleanly,
+            "stop_reason": stop_reason,
             "video_frames": video_frames,
             "audio_frames": audio_frames,
             "elapsed": recording_elapsed,
             "stats": dict(latest_stats),
+            "reconnected_for_fallback": reconnected_for_fallback,
         }
 
     if mode == "test":
@@ -3013,28 +3550,48 @@ def run_session(
     # mode == "record"
     emit("saving")
     try:
-        if h264_path is None or not h264_path.exists() or h264_path.stat().st_size == 0:
+        if ts_path is None or not ts_path.exists() or ts_path.stat().st_size == 0 or not video_frames:
             raise CompanionError("No video received. Check connection and camera access.")
         if mic == "phone" and (aac_path is None or not aac_path.exists() or aac_path.stat().st_size == 0):
             raise CompanionError("No phone audio received. Check microphone access.")
-        if active_codec == "hevc":
-            # TCP timestamps share Android's monotonic origin. Exclude camera
-            # startup and preserve the measured span if the frame rate varied.
-            span_us = last_video_pts - first_video_pts
-            if video_frames > 1 and span_us > 0:
-                measured = (video_frames - 1) * 1_000_000 / span_us
-                if 1 <= measured <= 120:
-                    fps = round(measured, 6)
-            offset_ms = (first_audio_pts - first_video_pts) // 1000 if first_audio_pts is not None else 0
-            final = _finalize_video_mp4(
-                folder, h264_path, aac_path, wav_path, fps, recording_elapsed,
-                av_offset_ms=offset_ms, align_audio=True, video_frames=video_frames,
-            )
-        else:
-            _mux_recording(h264_path, aac_path, raw_mkv, fps)
-            final = _finalize_with_capture(folder, raw_mkv, wav_path, rotation, recording_elapsed, quality)
+        expected = SHAPES[quality]
+        if rotation in ("90", "270"):
+            expected = expected[::-1]
+        muxed_frames = ts_muxer.frame_count if ts_muxer is not None else video_frames
+        video_duration = (ts_muxer.pts_90k / 90000.0 + 1.0 / float(fps)) if ts_muxer is not None else None
+        offset_ms = (first_audio_pts - first_video_pts) // 1000 if (first_audio_pts is not None and first_video_pts is not None) else 0
+        mic_lead_ms = None
+        if mic_start_mono is not None and video_start_mono is not None:
+            mic_lead_ms = max(0, round((video_start_mono - mic_start_mono) * 1000))
+        _write_recovery_metadata(tmp_dir, {
+            "codec": active_codec,
+            "video_file": ts_path.name,
+            "audio_file": aac_path.name if aac_path else (wav_path.name if wav_path else None),
+            "width": expected[0],
+            "height": expected[1],
+            "fps": fps,
+            "mic": mic,
+            "rotation": int(rotation),
+            "transport": "tcp",
+            "video_frames": muxed_frames,
+            "audio_frames": audio_frames,
+            "audio_gap_frames": aac_gap_writer.inserted_silence_frames if aac_gap_writer is not None else 0,
+            "audio_gap_ms": aac_gap_writer.inserted_silence_ms if aac_gap_writer is not None else 0,
+            "partial": not stopped_cleanly,
+            "stop_reason": stop_reason,
+            "video_duration": video_duration,
+            "av_offset_ms": offset_ms,
+            "mic_lead_ms": mic_lead_ms,
+            "created_at": time.strftime("%Y-%m-%dT%H:%M:%S"),
+        })
+        final = _finalize_video_mp4(
+            folder, ts_path, aac_path, wav_path, fps, recording_elapsed,
+            av_offset_ms=offset_ms, align_audio=True, video_frames=muxed_frames,
+            video_duration=video_duration, codec=active_codec, expected=expected,
+            mic_lead_ms=mic_lead_ms,
+        )
     except Exception as exc:
-        has_video = h264_path is not None and h264_path.exists() and h264_path.stat().st_size > 0
+        has_video = any(p is not None and p.exists() and p.stat().st_size > 0 for p in (ts_path, h264_path))
         if not has_video and tmp_dir is not None:
             shutil.rmtree(tmp_dir, ignore_errors=True)
         if isinstance(exc, CompanionError):
@@ -3049,6 +3606,7 @@ def run_session(
     return {
         "final": final,
         "partial": not stopped_cleanly,
+        "stop_reason": stop_reason,
         "video_frames": video_frames,
         "audio_frames": audio_frames,
         "first_video_pts": first_video_pts,
@@ -3183,12 +3741,13 @@ def _resolve_cli_endpoint(ip_opt, port_opt, store):
 def _cli_probe(args):
     tls_dir = _pop_option(args, "--tls-dir")
     explicit = _pop_option(args, "--explicit") or ""
+    device_id = _pop_option(args, "--device-id")
     timeout = _parse_timeout(_pop_option(args, "--timeout"), 2.0)
     if args:
         raise CompanionError("Unexpected arguments for probe.")
     store = PairedStore(tls_dir)
-    primary = store.primary()
-    if primary is None:
+    target = store.get(device_id) if device_id is not None else store.primary()
+    if target is None:
         _default_report(json.dumps({"state": "unpaired"}, separators=(",", ":")))
         return
     try:
@@ -3196,14 +3755,17 @@ def _cli_probe(args):
     except CompanionError as exc:
         _default_report(json.dumps({
             "state": "error",
-            "name": primary["name"],
+            "name": target["name"],
+            "device_id": target["device_id"],
             "message": str(exc),
         }, separators=(",", ":")))
         return
     last_err = ""
     for ip, port, source in candidates:
         try:
-            ssock, updated, _hello = connect_paired(tls_dir, store, ip, port, timeout=timeout)
+            ssock, updated, _hello = connect_paired(
+                tls_dir, store, ip, port, device_id=target["device_id"], timeout=timeout,
+            )
             try:
                 ssock.close()
             except OSError:
@@ -3219,93 +3781,14 @@ def _cli_probe(args):
             return
         except CompanionError as exc:
             last_err = str(exc)
-            if explicit:
+            if explicit or "does not match paired" in last_err.lower():
                 break
     _default_report(json.dumps({
         "state": "missing",
-        "device_id": primary["device_id"],
-        "name": primary["name"],
+        "device_id": target["device_id"],
+        "name": target["name"],
         "message": last_err,
     }, separators=(",", ":")))
-
-
-def _cli_pair_qr(args):
-    tls_dir = _pop_option(args, "--tls-dir")
-    ip_opt = _pop_option(args, "--ip")
-    port_opt = _pop_option(args, "--port")
-    out_opt = _pop_option(args, "--out")
-    rgba_shm = _pop_option(args, "--rgba-shm", takes_value=False)
-    timeout = _parse_timeout(_pop_option(args, "--timeout"), float(PAIR_WINDOW_SECONDS))
-    if args:
-        raise CompanionError("Unexpected arguments for pair-qr.")
-
-    _cert_path, _key_path, laptop_fp = ensure_identity(tls_dir)
-    store = PairedStore(tls_dir)
-    session = new_pair_session(laptop_fp, ttl=timeout)
-
-    cleanup_dir = None
-    if out_opt:
-        png_path = Path(out_opt)
-    else:
-        qr_root = "/dev/shm" if rgba_shm and Path("/dev/shm").is_dir() else None
-        cleanup_dir = Path(tempfile.mkdtemp(prefix="phonecam-qr-", dir=qr_root))
-        _chmod_safe(cleanup_dir, 0o700)
-        png_path = cleanup_dir / "pair.png"
-    rgba_path = (png_path.with_suffix(".rgba")) if rgba_shm else None
-
-    try:
-        render_qr_png(session["payload_json"], png_path)
-        if rgba_path is not None:
-            rendered, w, h = render_qr_rgba(png_path, rgba_path, size=240)
-            _default_report(f"qr_rgba {rendered} {w} {h}")
-        _default_report(f"qr {png_path}")
-        deadline = time.monotonic() + timeout
-        last_err = None
-        while time.monotonic() < deadline:
-            if not sys.stdin.isatty():
-                readable, _, _ = select.select([0], [], [], 0)
-                if readable:
-                    raise CompanionError("Pairing cancelled.")
-            candidates = _resolve_cli_endpoint(ip_opt, port_opt, store)
-            for ip, port, _source in candidates:
-                if time.monotonic() >= deadline:
-                    break
-                if not sys.stdin.isatty():
-                    readable, _, _ = select.select([0], [], [], 0)
-                    if readable:
-                        raise CompanionError("Pairing cancelled.")
-                remaining = max(1.0, min(5.0, deadline - time.monotonic()))
-                try:
-                    rec = pair_with_phone(
-                        tls_dir, store, ip, port,
-                        token=session["token"], timeout=remaining,
-                    )
-                    session["used"] = True
-                    session["token"] = ""
-                    _default_report(f"paired to {rec['name']} ({ip}:{port})")
-                    return
-                except CompanionError as exc:
-                    last_err = exc
-                    msg = str(exc).lower()
-                    if "rejected" in msg or "fingerprint mismatch" in msg:
-                        raise
-            time.sleep(min(1.5, max(0.05, deadline - time.monotonic())))
-        raise last_err or CompanionError("Pairing timed out. No phone found.")
-    finally:
-        session["token"] = ""
-        session["payload"] = {}
-        session["payload_json"] = ""
-        try:
-            png_path.unlink(missing_ok=True)
-        except OSError:
-            pass
-        if rgba_path is not None:
-            try:
-                rgba_path.unlink(missing_ok=True)
-            except OSError:
-                pass
-        if cleanup_dir is not None:
-            shutil.rmtree(cleanup_dir, ignore_errors=True)
 
 
 def _cli_pair_code(args):
@@ -3329,7 +3812,8 @@ def _cli_pair_code(args):
     for ip, port, _source in candidates:
         try:
             rec = pair_with_phone(tls_dir, store, ip, port, code=code, timeout=timeout)
-            _default_report(f"paired to {rec['name']} ({ip}:{port})")
+            fp_short = rec.get("sha256", "")[:12]
+            _default_report(f"paired to {rec['name']} ({ip}:{port}) [{fp_short}]")
             return
         except CompanionError as exc:
             last_err = exc
@@ -3396,6 +3880,67 @@ def _cli_session(args):
         )
 
 
+def _cli_recovery(args):
+    output_dir = _pop_option(args, "--output-dir")
+    if args:
+        raise CompanionError("Unexpected arguments for recovery.")
+    items = list_recovery_folders(output_dir)
+    _default_report(json.dumps({"folders": items}, separators=(",", ":")))
+
+
+def _cli_recover(args):
+    discard = _pop_option(args, "--discard", takes_value=False)
+    output_dir = _pop_option(args, "--output-dir")
+    if len(args) != 1:
+        raise CompanionError("Specify one recovery folder path.")
+    target = Path(args[0]).resolve()
+    if not target.is_dir() or not target.name.startswith("Recovery-"):
+        raise CompanionError("Invalid recovery folder.")
+    if discard:
+        shutil.rmtree(target)
+        _default_report(f"discarded {target.name}")
+        return
+    folder = Path(output_dir) if output_dir is not None else target.parent
+    meta = {}
+    meta_path = target / "session.json"
+    if meta_path.is_file():
+        meta = json.loads(meta_path.read_text(encoding="utf-8"))
+    video_name = meta.get("video_file")
+    video_path = (target / video_name) if video_name else None
+    if video_path is None or not video_path.is_file():
+        for cand in ("video.ts", "video.hevc", "video.h264"):
+            if (target / cand).is_file():
+                video_path = target / cand
+                break
+    if video_path is None or not video_path.is_file():
+        raise CompanionError("No video data found in recovery folder.")
+    audio_name = meta.get("audio_file")
+    audio_path = (target / audio_name) if audio_name and (target / audio_name).is_file() else None
+    wav_path = (target / "mic.wav") if (target / "mic.wav").is_file() else None
+    if audio_path is None and wav_path is None:
+        for cand in ("audio.opus.ogg", "audio.aac"):
+            if (target / cand).is_file():
+                audio_path = target / cand
+                break
+    fps = float(meta.get("fps") or 30)
+    codec = meta.get("codec") or ("hevc" if video_path.suffix == ".hevc" else "h264")
+    expected = None
+    if meta.get("width") and meta.get("height"):
+        expected = (int(meta["width"]), int(meta["height"]))
+    elapsed = max(float(meta.get("video_duration") or 0), 60.0)
+    final = _finalize_video_mp4(
+        folder, video_path, audio_path, wav_path, fps, elapsed,
+        av_offset_ms=int(meta.get("av_offset_ms") or 0),
+        align_audio=bool(meta.get("video_duration")),
+        video_frames=int(meta.get("video_frames") or 0),
+        video_duration=meta.get("video_duration"),
+        codec=codec, expected=expected,
+        mic_lead_ms=meta.get("mic_lead_ms"),
+    )
+    shutil.rmtree(target)
+    _default_report(f"partial {final.name}")
+
+
 def main(argv=None):
     os.umask(0o077)
     args = list(sys.argv[1:] if argv is None else argv)
@@ -3411,14 +3956,16 @@ def main(argv=None):
             _cli_discover(rest)
         elif cmd == "probe":
             _cli_probe(rest)
-        elif cmd == "pair-qr":
-            _cli_pair_qr(rest)
         elif cmd == "pair-code":
             _cli_pair_code(rest)
         elif cmd == "unpair":
             _cli_unpair(rest)
         elif cmd == "session":
             _cli_session(rest)
+        elif cmd == "recovery":
+            _cli_recovery(rest)
+        elif cmd == "recover":
+            _cli_recover(rest)
         else:
             raise CompanionError(f"Unknown subcommand: {cmd}")
     except CompanionError as exc:

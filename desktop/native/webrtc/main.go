@@ -441,9 +441,12 @@ func runReceiver(cfg config, stdin io.Reader, out *emitter, sigCh <-chan os.Sign
 				pp, ppErr := startVideoPreviewPipe(
 					activeCodec, cfg.view, cfg.mode, cfg.width, cfg.height, cfg.sessionDir, cfg.hwaccel, cfg.v4l2Dev,
 					func() { sendPLI(ssrc) },
+					func(component, message string) {
+						out.send(map[string]any{"type": "warn", "component": component, "message": message})
+					},
 				)
 				if ppErr != nil {
-					out.sendErr("Unable to start preview decoder: " + ppErr.Error())
+					out.send(map[string]any{"type": "warn", "component": "preview", "message": "Unable to start preview decoder: " + ppErr.Error()})
 				} else {
 					previewMu.Lock()
 					previewPipe = pp
@@ -742,22 +745,30 @@ loop:
 
 			prevTime = now
 
-			var previewDrops int64
+			var previewDrops, vcamDrops int64
+			var vcamFailed bool
 			previewMu.Lock()
 			if previewPipe != nil {
 				previewDrops = previewPipe.dropped.Load()
+				vcamDrops = previewPipe.vcamDropped.Load()
+				vcamFailed = previewPipe.vcamFailed.Load()
 			}
 			previewMu.Unlock()
 			out.send(map[string]any{
-				"type":         "stats",
-				"transport":    "webrtc",
-				"codec_video":  codecName.Load().(string),
-				"fps":          float64(int(fps*10+0.5)) / 10.0,
-				"bitrate_kbps": int(kbps + 0.5),
-				"dropped":      stats.dropped.Load() + previewDrops,
-				"nacks":        stats.nacks.Load(),
-				"plis":         stats.plis.Load(),
-				"packets_lost": lost,
+				"type":            "stats",
+				"transport":       "webrtc",
+				"codec_video":     codecName.Load().(string),
+				"fps":             float64(int(fps*10+0.5)) / 10.0,
+				"bitrate_kbps":    int(kbps + 0.5),
+				"video_frames":    vf,
+				"audio_frames":    stats.audioFrames.Load(),
+				"dropped":         stats.dropped.Load(),
+				"preview_dropped": previewDrops,
+				"vcam_dropped":    vcamDrops,
+				"vcam_failed":     vcamFailed,
+				"nacks":           stats.nacks.Load(),
+				"plis":            stats.plis.Load(),
+				"packets_lost":    lost,
 			})
 		}
 	}

@@ -42,12 +42,6 @@
             </intent-filter>
         </activity>
 
-        <activity
-            android:name=".QrScanActivity"
-            android:exported="false"
-            android:screenOrientation="portrait"
-            android:theme="@style/Theme.PhoneCamCompanion" />
-
         <service
             android:name=".CompanionService"
             android:enabled="true"

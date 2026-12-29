@@ -331,30 +331,6 @@ fn update_image(mut r: ui.app.Runner<ui.app.Main, Msg>, mut s: State) needs { st
     r.invalidate(ui.app.MAIN)
 }
 
-fn update_qr_image(mut r: ui.app.Runner<ui.app.Main, Msg>, mut s: State) needs { std.sys.Fs, ui.WindowHost } {
-    let old = s.qr_image
-    if !s.sheet || s.transport != .Companion || s.qr_path.is_empty() || !s.qr_path.starts_with("/dev/shm/phonecam-qr-") {
-        if !old.is_none() {
-            let _ = r.with_window(ui.app.MAIN, |mut w| { w.release_image(old) })
-            s.qr_image = ui.ImageId.none()
-            r.invalidate(ui.app.MAIN)
-        }
-        return
-    }
-    if !old.is_none() { return }
-    let pixels = try { std.sys.Fs.read(s.qr_path)? } catch {
-        std.sys.IoError { .. } => return
-    }
-    let size = s.qr_size
-    if pixels.len() != size * size * 4 { return }
-    let image = old
-    let _ = r.with_window(ui.app.MAIN, |mut w| {
-        image = w.replace_image(old, pixels, size, size)
-    })
-    s.qr_image = image
-    r.invalidate(ui.app.MAIN)
-}
-
 pub fn main() -> u8 {
     provide { std.sys.Host, ui.WindowHost } {
         let s = State { link: .Missing }
@@ -436,7 +412,6 @@ pub fn main() -> u8 {
                 if !save_settings(dir, current) { s.notice = "Could not save preferences." }
             }
             update_image(mut r, mut s)
-            update_qr_image(mut r, mut s)
         }
         0u8
     }

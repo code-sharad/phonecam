@@ -182,8 +182,11 @@ type videoPreviewPipe struct {
 	waitingForKeyframe     bool
 	vcamWaitingForKeyframe bool
 	vcamFailed             atomic.Bool
+	previewFailed          atomic.Bool
 	dropped                atomic.Int64
+	vcamDropped            atomic.Int64
 	onNeedKeyframe         func()
+	onError                func(component, message string)
 	frameBytes             int
 	sessionDir             string
 	maxFPS                 float64
@@ -202,12 +205,20 @@ func startV4L2Process(codec, useHW string, width, height int, v4l2Dev string) (*
 	return vcamCmd, vcamStdin, nil
 }
 
+func (p *videoPreviewPipe) reportError(component, message string) {
+	if p.onError != nil {
+		p.onError(component, message)
+	}
+}
+
 func (p *videoPreviewPipe) attachV4L2(codec, useHW string, width, height int, v4l2Dev string) {
 	if v4l2Dev == "" {
 		return
 	}
 	vcamCmd, vcamStdin, err := startV4L2Process(codec, useHW, width, height, v4l2Dev)
 	if err != nil {
+		p.vcamFailed.Store(true)
+		p.reportError("vcam", "Unable to start virtual camera: "+err.Error())
 		return
 	}
 	p.vcamCmd = vcamCmd
@@ -226,6 +237,7 @@ func startVideoPreviewPipe(
 	hwaccel string,
 	v4l2Dev string,
 	onNeedKeyframe func(),
+	onError func(component, message string),
 ) (*videoPreviewPipe, error) {
 	if v4l2Dev != "" && !validV4L2Device(v4l2Dev) {
 		return nil, fmt.Errorf("invalid v4l2 device: %s", v4l2Dev)
@@ -256,6 +268,7 @@ func startVideoPreviewPipe(
 			done:           make(chan struct{}),
 			writerDone:     make(chan struct{}),
 			onNeedKeyframe: onNeedKeyframe,
+			onError:        onError,
 		}
 		close(p.done)
 		go p.runWriter()
@@ -279,6 +292,7 @@ func startVideoPreviewPipe(
 			done:           make(chan struct{}),
 			writerDone:     make(chan struct{}),
 			onNeedKeyframe: onNeedKeyframe,
+			onError:        onError,
 		}
 		close(p.done)
 		go p.runWriter()
@@ -309,6 +323,7 @@ func startVideoPreviewPipe(
 		done:           make(chan struct{}),
 		writerDone:     make(chan struct{}),
 		onNeedKeyframe: onNeedKeyframe,
+		onError:        onError,
 		frameBytes:     width * height * 4,
 		sessionDir:     sessionDir,
 		maxFPS:         30.0,
@@ -324,9 +339,18 @@ func (p *videoPreviewPipe) runWriter() {
 	defer func() { _ = p.stdin.Close() }()
 	for data := range p.ch {
 		if _, err := p.stdin.Write(data); err != nil {
+			if p.previewFailed.CompareAndSwap(false, true) && !p.isClosed() {
+				p.reportError("preview", "Preview decoder stopped: "+err.Error())
+			}
 			return
 		}
 	}
+}
+
+func (p *videoPreviewPipe) isClosed() bool {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return p.closed
 }
 
 func (p *videoPreviewPipe) runVcamWriter() {
@@ -341,7 +365,9 @@ func (p *videoPreviewPipe) runVcamWriter() {
 			continue
 		}
 		if _, err := p.vcamStdin.Write(data); err != nil {
-			p.vcamFailed.Store(true)
+			if p.vcamFailed.CompareAndSwap(false, true) && !p.isClosed() {
+				p.reportError("vcam", "Virtual camera writer failed: "+err.Error())
+			}
 			_ = p.vcamStdin.Close()
 		}
 	}
@@ -404,7 +430,10 @@ func (p *videoPreviewPipe) push(data []byte, isKeyframe bool) bool {
 				p.vcamWaitingForKeyframe = false
 			default:
 				p.vcamWaitingForKeyframe = true
+				p.vcamDropped.Add(1)
 			}
+		} else {
+			p.vcamDropped.Add(1)
 		}
 	}
 	p.mu.Unlock()

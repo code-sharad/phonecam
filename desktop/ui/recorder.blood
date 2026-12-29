@@ -2,7 +2,7 @@ namespace phonecam
 
 @derive(Copy, Eq) enum Mode { Idle, Preview, Record, Test }
 @derive(Copy, Eq) enum Monitor { Off, Meter, Listen }
-@derive(Copy, Eq) enum ConnOp { None, Pair, Connect, Disconnect, Scan, CompProbe, CompPairQr, CompPairCode, CompUnpair }
+@derive(Copy, Eq) enum ConnOp { None, Pair, Connect, Disconnect, Scan, CompProbe, CompPairCode, CompUnpair }
 @derive(Eq) enum Msg {
     Refresh, Lens(bool), Rotate(u64), Mic(bool), Start(Mode), Tick, Folder, Quit, Ignore
     View(bool), Quality(u64), Bitrate(u64), MonitorMic(Monitor), Webcam(bool)
@@ -10,7 +10,7 @@ namespace phonecam
     PairAddr(str), PairCode(str), ConnectAddr(str)
     PairMsg, ConnectMsg, DisconnectMsg, ScanMsg
     SuggestPair(str), SuggestConnect(str), ConnTick
-    CompAddr(str), CompCode(str), CompProbeMsg, CompPairQrMsg, CompPairCodeMsg, CompUnpairMsg, CancelQr
+    CompAddr(str), CompCode(str), CompProbeMsg, CompPairCodeMsg, CompUnpairMsg
 }
 struct State {
     link: Link
@@ -55,9 +55,6 @@ struct State {
     comp_paired: bool = false
     comp_name: str = ""
     comp_ip: str = ""
-    qr_path: str = ""
-    qr_size: u64 = 240
-    qr_image: ui.ImageId = ui.ImageId.none()
 }
 
 fn preferences(s: State) -> str {
@@ -134,33 +131,10 @@ fn saved_endpoint(s: State) -> str {
     }
 }
 
-fn cancel_qr_state(mut s: State, close: bool) {
-    if close { s.sheet = false }
-    s.qr_path = ""
+fn close_sheet(mut s: State) {
+    s.sheet = false
     s.comp_code = ""
     s.pair_code = ""
-    if s.conn_op == .CompPairQr {
-        s.conn_op = .None
-        s.conn_target = ""
-        s.conn_elapsed = 0
-        s.conn_notice = ""
-    }
-}
-
-fn close_sheet(mut s: State) {
-    cancel_qr_state(mut s, true)
-}
-
-fn cancel_qr_child(mut s: State, mut conn_child: Option<std.sys.IoChild>, close: bool) needs { std.sys.Process } {
-    let was_qr = s.conn_op == .CompPairQr
-    cancel_qr_state(mut s, close)
-    if was_qr {
-        let old = std.mem.replace(mut conn_child, .None)
-        if move old is .Some(c) {
-            c.close_stdin()
-            put_conn(mut conn_child, move c)
-        }
-    }
 }
 
 fn extract_error_line(text: str, fallback: str) -> str {
@@ -315,33 +289,12 @@ fn begin_conn(mut s: State, op: ConnOp, move args: Vec<str>, notice: str,
     begin_conn_prog(mut s, "adb", op, move args, notice, false, mut conn_child, mut cmds)
 }
 
-fn receive_conn_line(mut s: State, text: str) {
-    for line in text.lines() {
-        let parts = std.text.split_whitespace(line)
-        if parts.len() >= 4u64 && parts[0] == "qr_rgba" {
-            let path = parts[1].clone()
-            if path.starts_with("/dev/shm/phonecam-qr-") {
-                let sz = try { std.num.parse_u64(parts[2])? } catch {
-                    std.Malformed { .. } => 240u64
-                    std.Overflow { .. } => 240u64
-                }
-                if sz >= 64u64 && sz <= 1024u64 {
-                    s.qr_path = path
-                    s.qr_size = sz
-                    s.conn_notice = "Scan this QR code with PhoneCam Companion on your phone."
-                }
-            }
-        }
-    }
-}
-
 fn finish_conn(mut s: State, text: str, exit: std.sys.Exit) needs { std.sys.Process } {
     let op = s.conn_op
     if op == .None { return }
     s.conn_op = .None
     s.pair_code = ""
     s.comp_code = ""
-    s.qr_path = ""
     let target = s.conn_target.clone()
     s.conn_target = ""
     let ok = exit == (std.sys.Exit.Code { code: 0u8 })
@@ -387,26 +340,11 @@ fn finish_conn(mut s: State, text: str, exit: std.sys.Exit) needs { std.sys.Proc
                 s.failed = false
                 s.conn_notice = if name.is_empty() { "Connected via Companion." } else { "Connected to $name." }
             } else if !paired {
-                s.conn_notice = "Not paired yet. Scan the QR code or enter a 6-digit code."
+                s.conn_notice = "Not paired yet. Enter the 6-digit code shown on your phone."
                 if !s.sheet && s.transport == .Companion { s.notice = guidance(.Companion, .Missing) }
             } else {
                 s.conn_notice = "Phone not reachable yet. Open PhoneCam Companion on your phone."
                 if !s.sheet && s.transport == .Companion { s.notice = guidance(.Companion, link) }
-            }
-        }
-        .CompPairQr => {
-            if ok && text.contains("paired to") {
-                let (paired, name) = detect_companion_status()
-                s.comp_paired = paired
-                s.comp_name = name.clone()
-                s.transport = .Companion
-                s.link = .Ready
-                s.notice = ""
-                s.failed = false
-                s.conn_notice = if name.is_empty() { "Paired via Companion." } else { "Paired with $name." }
-                close_sheet(mut s)
-            } else {
-                s.conn_notice = extract_error_line(text, "QR pairing cancelled or timed out. Try again.")
             }
         }
         .CompPairCode => {
@@ -462,21 +400,9 @@ fn conn_tick(mut s: State, mut cmds: ui.Cmds<Msg>, mut conn_child: Option<std.sy
             cmds.after(std.time.millis(100), .ConnTick)
             return
         }
-        if s.conn_op == .CompPairQr {
-            let chunk = std.bytes.Bytes.new()
-            try {
-                let _ = c.read_stdout_within(mut chunk, 0u64)?
-                if chunk.len() > 0 { receive_conn_line(mut s, chunk.to_str()?) }
-            } catch {
-                std.sys.IoError { .. } => {}
-                std.Malformed { .. } => {}
-            }
-        }
         let done = try { c.try_wait()? } catch { std.sys.IoError { .. } => .Some(std.sys.Exit.Unknown) }
         if done.is_none() {
-            let limit = if s.conn_op == .CompPairQr { 650u64 } else { 150u64 }
-            if s.conn_elapsed > limit {
-                if s.conn_op == .CompPairQr { c.close_stdin() }
+            if s.conn_elapsed > 150u64 {
                 c.abort()
                 s.conn_notice = match s.conn_op {
                     .Pair => "Pairing timed out. Check the address and code."
@@ -484,7 +410,6 @@ fn conn_tick(mut s: State, mut cmds: ui.Cmds<Msg>, mut conn_child: Option<std.sy
                     .Disconnect => "Disconnect timed out. Try again."
                     .Scan => "Search timed out. Try again."
                     .CompProbe => "Phone did not respond. Open PhoneCam Companion on your phone."
-                    .CompPairQr => "QR pairing timed out. Try again."
                     .CompPairCode => "Pairing timed out. Check the code and phone address."
                     .CompUnpair => "Unpair timed out. Try again."
                     .None => ""
@@ -494,7 +419,6 @@ fn conn_tick(mut s: State, mut cmds: ui.Cmds<Msg>, mut conn_child: Option<std.sy
                 s.conn_op = .None
                 s.pair_code = ""
                 s.comp_code = ""
-                s.qr_path = ""
                 s.conn_target = ""
                 return
             }
@@ -570,6 +494,20 @@ fn receive(mut s: State, text: str) {
         if parts.len() < 2 { continue }
         if name == "link" {
             s.link_stats = line[5..line.len()].clone()
+            continue
+        }
+        if name == "warn" {
+            // Non-fatal warnings (vcam, preview, low disk, stream error during drain)
+            // surface immediately without aborting or falsely hiding an active take.
+            if parts.len() >= 3 {
+                let comp_len = parts[1].len()
+                let prefix = 6 + comp_len
+                if prefix < line.len() {
+                    s.notice = line[prefix..line.len()].clone()
+                }
+            } else {
+                s.notice = line[5..line.len()].clone()
+            }
             continue
         }
         if name == "source" {
@@ -669,7 +607,7 @@ fn update(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>, mut child: Option
     match msg {
         .Ignore => {}
         .Quit => {
-            if s.sheet { cancel_qr_child(mut s, mut conn_child, true) } else { cmds.quit() }
+            if s.sheet { close_sheet(mut s) } else { cmds.quit() }
         }
         .Tick => tick(mut s, mut cmds, mut child)
         .ConnTick => conn_tick(mut s, mut cmds, mut conn_child)
@@ -717,26 +655,17 @@ fn update(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>, mut child: Option
                 }
             }
         }
-        .CancelQr => {
-            if s.conn_op == .CompPairQr {
-                cancel_qr_child(mut s, mut conn_child, false)
-            }
-        }
         .CloseConn => {
-            cancel_qr_child(mut s, mut conn_child, true)
+            close_sheet(mut s)
         }
         .TransportSel(t) => {
-            if s.mode == .Idle && (s.conn_op == .None || (s.conn_op == .CompPairQr && t != s.transport)) {
-                if s.conn_op == .CompPairQr {
-                    cancel_qr_child(mut s, mut conn_child, false)
-                }
-                if t == s.transport && s.conn_op == .None {
+            if s.mode == .Idle && s.conn_op == .None {
+                if t == s.transport {
                     s.conn_notice = ""
                     return
                 }
                 s.transport = t
                 s.conn_notice = ""
-                s.qr_path = ""
                 s.comp_code = ""
                 s.pair_code = ""
                 if t == .Wifi && s.connect_addr.is_empty() && !s.last_wifi.is_empty() {
@@ -789,26 +718,6 @@ fn update(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>, mut child: Option
                         args.push(addr)
                     }
                     begin_conn_prog(mut s, "python3", .CompProbe, move args, "Looking for phone…", false, mut conn_child, mut cmds)
-                }
-            }
-        }
-        .CompPairQrMsg => {
-            if s.mode == .Idle && s.conn_op == .None {
-                let addr = s.comp_addr.trim().clone()
-                if !valid_companion_addr(addr) {
-                    s.conn_notice = "Enter a valid phone IP or IP:port, or leave blank for auto-detect."
-                } else {
-                    s.last_companion = addr.clone()
-                    s.qr_path = ""
-                    let args: Vec<str> = []
-                    args.push("companion.py".clone())
-                    args.push("pair-qr".clone())
-                    args.push("--rgba-shm".clone())
-                    if !addr.is_empty() {
-                        args.push("--ip".clone())
-                        args.push(addr)
-                    }
-                    begin_conn_prog(mut s, "python3", .CompPairQr, move args, "Generating QR code…", true, mut conn_child, mut cmds)
                 }
             }
         }
@@ -1111,40 +1020,22 @@ test "embedded preview frames match the rotated camera resolution" {
     assert preview_shape(270, 720) == (720u64, 1280u64)
 }
 
-test "cancel_qr_state clears qr and codes while optionally keeping sheet open" {
+test "close_sheet clears codes and closes sheet" {
     let s = State {
         link: .Offline,
         sheet: true,
         transport: .Companion,
-        conn_op: .CompPairQr,
-        conn_target: "10.0.0.1",
-        conn_elapsed: 12u64,
-        conn_notice: "Scan this QR code with PhoneCam Companion on your phone.",
-        qr_path: "/dev/shm/phonecam-qr-abc/pair.rgba",
         comp_code: "123456",
         pair_code: "654321",
     }
-    cancel_qr_state(mut s, false)
-    assert s.sheet
-    assert s.qr_path.is_empty()
+    close_sheet(mut s)
+    assert !s.sheet
     assert s.comp_code.is_empty()
     assert s.pair_code.is_empty()
-    assert s.conn_op == .None
-    assert s.conn_target.is_empty()
-    assert s.conn_elapsed == 0u64
-    assert s.conn_notice.is_empty()
-    s.conn_op = .CompPairQr
-    s.qr_path = "/dev/shm/phonecam-qr-xyz/pair.rgba"
-    s.comp_code = "111222"
-    cancel_qr_state(mut s, true)
-    assert !s.sheet
-    assert s.qr_path.is_empty()
-    assert s.comp_code.is_empty()
-    assert s.conn_op == .None
 }
 
 test "extract_error_line returns single safe error line or fallback" {
-    assert extract_error_line("qr /tmp/x\nerror Phone unreachable.\n", "fallback") == "Phone unreachable."
+    assert extract_error_line("error Phone unreachable.\n", "fallback") == "Phone unreachable."
     assert extract_error_line("error 123456\n", "fallback") == "fallback"
     assert extract_error_line("no error here", "fallback") == "fallback"
 }

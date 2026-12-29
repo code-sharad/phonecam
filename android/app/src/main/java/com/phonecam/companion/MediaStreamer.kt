@@ -38,10 +38,12 @@ import android.view.Surface
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
 import java.nio.FloatBuffer
+import java.util.ArrayDeque
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.Executor
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicLong
 import java.util.concurrent.atomic.AtomicReference
 import kotlin.math.abs
 import kotlin.math.hypot
@@ -317,12 +319,28 @@ class MediaStreamer(
         val exposureMax: Int = 0,
     )
 
+    data class StopSummary(
+        val videoFrames: Long = 0L,
+        val audioFrames: Long = 0L,
+        val audioDroppedChunks: Long = 0L,
+        val lastVideoPtsUs: Long = -1L,
+        val lastAudioPtsUs: Long = -1L,
+    )
+
     class StreamStartException(val code: String, message: String, cause: Throwable? = null) :
         Exception(message, cause)
 
     private val stopped = AtomicBoolean(false)
+    private val draining = AtomicBoolean(false)
+    private val mediaEnabled = AtomicBoolean(false)
     private val stopNotified = AtomicBoolean(false)
     private val stopLock = Any()
+    private val emittedVideoFrames = AtomicLong(0L)
+    private val emittedAudioFrames = AtomicLong(0L)
+    private val audioDroppedChunks = AtomicLong(0L)
+    private val lastAudioPtsUsRef = AtomicLong(-1L)
+    private var pendingRepeatingRequest: Pair<CameraDevice, Surface>? = null
+    private var pendingAudioAutoStop: Boolean? = null
 
     @Volatile
     private var originNs: Long = 0L
@@ -446,7 +464,7 @@ class MediaStreamer(
 
         if (config.mode == "test") {
             try {
-                startAudioPipeline(autoStopAfterTest = true)
+                startAudioPipeline(autoStopAfterTest = true, deferStart = true)
             } catch (e: StreamStartException) {
                 stopInternal(notify = false, reason = "mic_error")
                 throw e
@@ -476,7 +494,7 @@ class MediaStreamer(
 
         if (config.audio && externalOutputSurface == null) {
             try {
-                startAudioPipeline(autoStopAfterTest = false)
+                startAudioPipeline(autoStopAfterTest = false, deferStart = true)
             } catch (e: StreamStartException) {
                 stopInternal(notify = false, reason = "mic_error")
                 throw e
@@ -484,6 +502,12 @@ class MediaStreamer(
                 stopInternal(notify = false, reason = "mic_error")
                 throw StreamStartException("mic_unavailable", "Unable to start microphone: ${e.message}", e)
             }
+        }
+
+        // For external output surfaces (WebRTC), start repeating immediately because
+        // libwebrtc owns framing and SDP negotiation precedes media flow.
+        if (externalOutputSurface != null) {
+            beginStreaming()
         }
 
         return StartedInfo(
@@ -497,9 +521,60 @@ class MediaStreamer(
         )
     }
 
-    fun stop() {
-        stopInternal(notify = false, reason = "requested")
+    /**
+     * Releases the media gate and begins camera/audio emission.
+     * Calling this only after queueing the control `started` message guarantees
+     * zero media packets ever precede the start acknowledgement.
+     */
+    fun beginStreaming() {
+        if (stopped.get() || !mediaEnabled.compareAndSet(false, true)) return
+        val repeat = pendingRepeatingRequest
+        pendingRepeatingRequest = null
+        val session = captureSession
+        val cHandler = cameraHandler
+        if (repeat != null && session != null && cHandler != null && !stopped.get()) {
+            try {
+                val request = buildCaptureRequest(repeat.first, repeat.second, triggerAfStart = false).build()
+                session.setRepeatingRequest(request, null, cHandler)
+            } catch (e: Exception) {
+                if (!stopped.get()) {
+                    Log.e(TAG, "Failed starting repeating capture request", e)
+                    stopAsync("camera_error")
+                }
+            }
+        }
+        val audioAutoStop = pendingAudioAutoStop
+        pendingAudioAutoStop = null
+        val record = audioRecord
+        val codec = audioEncoder
+        if (audioAutoStop != null && record != null && codec != null && !stopped.get()) {
+            val audioStartOffsetUs = max(0L, (SystemClock.elapsedRealtimeNanos() - originNs) / 1_000L)
+            audioThread = Thread(
+                { runAudioLoop(record, codec, audioStartOffsetUs, audioAutoStop) },
+                "phonecam-audio",
+            ).apply {
+                isDaemon = true
+                start()
+            }
+        }
     }
+
+    fun stop() {
+        stopInternal(notify = false, reason = "requested", drain = false)
+    }
+
+    fun stopAndDrain(timeoutMs: Long = 2_000L): StopSummary {
+        stopInternal(notify = false, reason = "requested", drain = true, drainTimeoutMs = timeoutMs)
+        return stopSummary()
+    }
+
+    fun stopSummary(): StopSummary = StopSummary(
+        videoFrames = emittedVideoFrames.get(),
+        audioFrames = emittedAudioFrames.get(),
+        audioDroppedChunks = audioDroppedChunks.get(),
+        lastVideoPtsUs = lastEmittedVideoPtsUs,
+        lastAudioPtsUs = lastAudioPtsUsRef.get(),
+    )
 
     fun attachPreviewSurface(surface: Surface, width: Int, height: Int) {
         if (stopped.get() || width <= 0 || height <= 0 || !surface.isValid) {
@@ -649,7 +724,15 @@ class MediaStreamer(
         }
     }
 
-    private fun stopInternal(notify: Boolean, reason: String) {
+    private fun stopInternal(
+        notify: Boolean,
+        reason: String,
+        drain: Boolean = false,
+        drainTimeoutMs: Long = 2_000L,
+    ) {
+        if (drain) {
+            draining.set(true)
+        }
         if (!stopped.compareAndSet(false, true)) {
             if (notify && stopNotified.compareAndSet(false, true)) {
                 onStopped(reason)
@@ -659,8 +742,10 @@ class MediaStreamer(
 
         synchronized(stopLock) {
             cameraHandler?.removeCallbacks(resetFocusRunnable)
+            pendingRepeatingRequest = null
+            pendingAudioAutoStop = null
 
-            // Stop camera session/device first so no more frames hit SurfaceTexture.
+            // 1. Stop camera acquisition first so no more frames hit SurfaceTexture.
             try {
                 captureSession?.stopRepeating()
             } catch (_: Exception) {
@@ -683,6 +768,38 @@ class MediaStreamer(
             }
             cameraInputSurface = null
 
+            // 2. When draining a recording, stop AudioRecord and let both encoders flush EOS
+            //    under a bounded deadline before tearing down codecs.
+            if (drain) {
+                try {
+                    audioRecord?.stop()
+                } catch (_: Exception) {
+                }
+                try {
+                    videoEncoder?.signalEndOfInputStream()
+                } catch (_: Exception) {
+                }
+                val deadlineMs = SystemClock.elapsedRealtime() + drainTimeoutMs.coerceIn(200L, 5_000L)
+                val vDrain = videoDrainThread
+                if (vDrain != null && Thread.currentThread() != vDrain) {
+                    val waitMs = (deadlineMs - SystemClock.elapsedRealtime()).coerceAtLeast(100L)
+                    try {
+                        vDrain.join(waitMs)
+                    } catch (_: InterruptedException) {
+                        Thread.currentThread().interrupt()
+                    }
+                }
+                val aDrain = audioThread
+                if (aDrain != null && Thread.currentThread() != aDrain) {
+                    val waitMs = (deadlineMs - SystemClock.elapsedRealtime()).coerceAtLeast(100L)
+                    try {
+                        aDrain.join(waitMs)
+                    } catch (_: InterruptedException) {
+                        Thread.currentThread().interrupt()
+                    }
+                }
+            }
+
             // Tear down EGL + SurfaceTexture on the GL thread that owns the context.
             val handler = glHandler
             if (handler != null && Thread.currentThread() != glThread) {
@@ -703,11 +820,11 @@ class MediaStreamer(
             }
 
             // Stop video drain thread and codec.
-            val drain = videoDrainThread
+            val drainThread = videoDrainThread
             videoDrainThread = null
-            if (drain != null && Thread.currentThread() != drain) {
+            if (drainThread != null && Thread.currentThread() != drainThread) {
                 try {
-                    drain.join(1_500)
+                    drainThread.join(1_500)
                 } catch (_: InterruptedException) {
                     Thread.currentThread().interrupt()
                 }
@@ -1003,9 +1120,7 @@ class MediaStreamer(
             ?: throw StreamStartException("camera_unavailable", "Camera session unavailable.")
         captureSession = session
 
-        val request = buildCaptureRequest(device, camSurface, triggerAfStart = false).build()
-        session.setRepeatingRequest(request, null, cHandler)
-
+        pendingRepeatingRequest = device to camSurface
         return outW to outH
     }
 
@@ -1384,7 +1499,7 @@ class MediaStreamer(
         return true
     }
 
-    private fun drawQuad() {
+    private fun drawQuad(bypassLook: Boolean = false) {
         GLES20.glUseProgram(glProgram)
         GLES20.glActiveTexture(GLES20.GL_TEXTURE0)
         GLES20.glBindTexture(GLES11Ext.GL_TEXTURE_EXTERNAL_OES, oesTextureId)
@@ -1393,7 +1508,7 @@ class MediaStreamer(
         GLES20.glUniformMatrix4fv(uStHandle, 1, false, stMatrix, 0)
         GLES20.glUniformMatrix4fv(uCropHandle, 1, false, cropMatrix, 0)
 
-        val effectiveLook = if (compareBypass) StudioLook.Params() else lookParams.clamped()
+        val effectiveLook = if (bypassLook) StudioLook.Params() else lookParams.clamped()
         if (uTexelSizeHandle >= 0) {
             val tx = if (cameraWidth > 0) 1f / cameraWidth.toFloat() else 1f / 1920f
             val ty = if (cameraHeight > 0) 1f / cameraHeight.toFloat() else 1f / 1080f
@@ -1446,11 +1561,11 @@ class MediaStreamer(
 
             updateTransformIfNeededLocked(outW, outH)
 
-            // 1. Render to hardware encoder EGLSurface.
+            // 1. Render to hardware encoder EGLSurface (never apply local Compare bypass to outgoing video).
             GLES20.glViewport(0, 0, outW, outH)
             GLES20.glClearColor(0f, 0f, 0f, 1f)
             GLES20.glClear(GLES20.GL_COLOR_BUFFER_BIT)
-            drawQuad()
+            drawQuad(bypassLook = false)
 
             val ptsNs = if (externalOutputSurface != null) {
                 val nowNs = SystemClock.elapsedRealtimeNanos()
@@ -1498,7 +1613,7 @@ class MediaStreamer(
 
             val vp = MediaTransform.computeFitViewport(outW, outH, pW, pH)
             GLES20.glViewport(vp.x, vp.y, vp.width, vp.height)
-            drawQuad()
+            drawQuad(bypassLook = compareBypass)
 
             if (!EGL14.eglSwapBuffers(eglDisplay, pSurf)) {
                 destroyPreviewSurfaceLocked()
@@ -1572,11 +1687,21 @@ class MediaStreamer(
 
     private fun drainVideoEncoder(encoder: MediaCodec) {
         val info = MediaCodec.BufferInfo()
-        while (!stopped.get()) {
+        var drainDeadlineMs = 0L
+        while (!stopped.get() || draining.get()) {
+            if (stopped.get() && draining.get()) {
+                val nowMs = SystemClock.elapsedRealtime()
+                if (drainDeadlineMs == 0L) {
+                    drainDeadlineMs = nowMs + EOS_DRAIN_DEADLINE_MS
+                } else if (nowMs >= drainDeadlineMs) {
+                    Log.w(TAG, "Video encoder EOS drain timed out")
+                    return
+                }
+            }
             val outIdx = try {
                 encoder.dequeueOutputBuffer(info, 10_000L)
             } catch (e: Exception) {
-                if (!stopped.get()) {
+                if (!stopped.get() && !draining.get()) {
                     Log.e(TAG, "Video encoder dequeue failed", e)
                     stopAsync("camera_error")
                 }
@@ -1617,13 +1742,14 @@ class MediaStreamer(
                                 val ptsUs = max(lastEmittedVideoPtsUs + 1L, candidate)
                                 lastEmittedVideoPtsUs = ptsUs
 
-                                if (!stopped.get()) {
+                                if (mediaEnabled.get() && (!stopped.get() || draining.get())) {
+                                    emittedVideoFrames.incrementAndGet()
                                     onFrame(Protocol.MSG_VIDEO, ptsUs, payload)
                                 }
                             }
                         }
                     } catch (e: Exception) {
-                        if (!stopped.get()) {
+                        if (!stopped.get() && !draining.get()) {
                             Log.e(TAG, "Failed emitting video frame", e)
                             stopAsync("camera_error")
                         }
@@ -1643,7 +1769,7 @@ class MediaStreamer(
     }
 
     @SuppressLint("MissingPermission")
-    private fun startAudioPipeline(autoStopAfterTest: Boolean) {
+    private fun startAudioPipeline(autoStopAfterTest: Boolean, deferStart: Boolean = false) {
         val minBuf = AudioRecord.getMinBufferSize(
             Protocol.AUDIO_SAMPLE_RATE,
             AudioFormat.CHANNEL_IN_MONO,
@@ -1685,6 +1811,10 @@ class MediaStreamer(
         if (record.recordingState != AudioRecord.RECORDSTATE_RECORDING) {
             throw StreamStartException("mic_unavailable", "Microphone failed to start recording.")
         }
+        if (deferStart) {
+            pendingAudioAutoStop = autoStopAfterTest
+            return
+        }
         val audioStartOffsetUs = max(0L, (SystemClock.elapsedRealtimeNanos() - originNs) / 1_000L)
 
         audioThread = Thread(
@@ -1704,59 +1834,112 @@ class MediaStreamer(
     ) {
         val pcmChunk = ByteArray(2_048) // 1024 mono 16-bit samples = 21.33 ms
         val info = MediaCodec.BufferInfo()
-        var totalSamples = 0L
-        var emittedAacFrames = 0L
+        var capturedSamples = 0L
+        var audioOriginUs = -1L
+        var lastEmittedAudioPtsUs = -1L
+        var eosQueued = false
+        var eosReceived = false
+        var eosDeadlineMs = 0L
 
-        while (!stopped.get()) {
-            if (autoStopAfterTest && (SystemClock.elapsedRealtimeNanos() - originNs) >= TEST_DURATION_NS) {
+        while (!stopped.get() || (draining.get() && !eosReceived)) {
+            if (autoStopAfterTest && !stopped.get() &&
+                (SystemClock.elapsedRealtimeNanos() - originNs) >= TEST_DURATION_NS
+            ) {
                 stopAsync("requested")
                 return
             }
 
-            val bytesRead = try {
-                record.read(pcmChunk, 0, pcmChunk.size)
-            } catch (e: Exception) {
-                if (!stopped.get()) {
-                    Log.e(TAG, "AudioRecord read failed", e)
-                    stopAsync("camera_error")
+            if (stopped.get() && draining.get()) {
+                val nowMs = SystemClock.elapsedRealtime()
+                if (eosDeadlineMs == 0L) {
+                    eosDeadlineMs = nowMs + EOS_DRAIN_DEADLINE_MS
+                } else if (nowMs >= eosDeadlineMs) {
+                    Log.w(TAG, "Audio encoder EOS drain timed out")
+                    return
                 }
-                return
-            }
-
-            if (bytesRead > 0) {
-                val inputIdx = try {
-                    codec.dequeueInputBuffer(10_000L)
+                if (!eosQueued) {
+                    val eosIdx = try {
+                        codec.dequeueInputBuffer(10_000L)
+                    } catch (_: Exception) {
+                        return
+                    }
+                    if (eosIdx >= 0) {
+                        val baseUs = if (audioOriginUs >= 0L) audioOriginUs else audioStartOffsetUs
+                        val eosPts = baseUs + (capturedSamples * 1_000_000L) / Protocol.AUDIO_SAMPLE_RATE
+                        try {
+                            codec.queueInputBuffer(eosIdx, 0, 0, eosPts, MediaCodec.BUFFER_FLAG_END_OF_STREAM)
+                            eosQueued = true
+                        } catch (_: Exception) {
+                            return
+                        }
+                    }
+                }
+            } else {
+                val bytesRead = try {
+                    record.read(pcmChunk, 0, pcmChunk.size)
                 } catch (e: Exception) {
                     if (!stopped.get()) {
-                        Log.e(TAG, "Audio encoder dequeueInput failed", e)
+                        Log.e(TAG, "AudioRecord read failed", e)
                         stopAsync("camera_error")
                     }
                     return
                 }
-                if (inputIdx >= 0) {
-                    val inputBuf = codec.getInputBuffer(inputIdx)
-                    if (inputBuf != null) {
-                        inputBuf.clear()
-                        val toCopy = minOf(bytesRead, inputBuf.remaining())
-                        inputBuf.put(pcmChunk, 0, toCopy)
-                        val inputPtsUs = audioStartOffsetUs + (totalSamples * 1_000_000L) / Protocol.AUDIO_SAMPLE_RATE
-                        totalSamples += (toCopy / 2).toLong()
-                        codec.queueInputBuffer(inputIdx, 0, toCopy, inputPtsUs, 0)
-                    } else {
-                        codec.queueInputBuffer(inputIdx, 0, 0, 0L, 0)
+
+                if (bytesRead > 0) {
+                    val chunkSamples = (bytesRead / 2).toLong()
+                    // Anchor audio origin on the first real PCM delivery from AudioRecord so
+                    // HAL startup latency (hundreds of ms on some phones) never shifts the
+                    // entire audio track early against the camera clock.
+                    if (audioOriginUs < 0L) {
+                        val nowUs = max(0L, (SystemClock.elapsedRealtimeNanos() - originNs) / 1_000L)
+                        val chunkDurUs = (chunkSamples * 1_000_000L) / Protocol.AUDIO_SAMPLE_RATE
+                        audioOriginUs = max(0L, nowUs - chunkDurUs)
                     }
+                    val inputPtsUs = audioOriginUs + (capturedSamples * 1_000_000L) / Protocol.AUDIO_SAMPLE_RATE
+                    var inputIdx = -1
+                    for (attempt in 0 until 3) {
+                        inputIdx = try {
+                            codec.dequeueInputBuffer(10_000L)
+                        } catch (e: Exception) {
+                            if (!stopped.get()) {
+                                Log.e(TAG, "Audio encoder dequeueInput failed", e)
+                                stopAsync("camera_error")
+                            }
+                            return
+                        }
+                        if (inputIdx >= 0 || stopped.get()) break
+                    }
+                    if (inputIdx >= 0) {
+                        val inputBuf = codec.getInputBuffer(inputIdx)
+                        if (inputBuf != null) {
+                            inputBuf.clear()
+                            val toCopy = minOf(bytesRead, inputBuf.remaining())
+                            inputBuf.put(pcmChunk, 0, toCopy)
+                            capturedSamples += (toCopy / 2).toLong()
+                            codec.queueInputBuffer(inputIdx, 0, toCopy, inputPtsUs, 0)
+                        } else {
+                            capturedSamples += chunkSamples
+                            audioDroppedChunks.incrementAndGet()
+                            codec.queueInputBuffer(inputIdx, 0, 0, inputPtsUs, 0)
+                        }
+                    } else {
+                        // Preserve the captured sample clock even when a PCM chunk must be dropped.
+                        capturedSamples += chunkSamples
+                        audioDroppedChunks.incrementAndGet()
+                        Log.w(TAG, "Audio encoder backpressure: dropped $chunkSamples PCM samples")
+                    }
+                } else if (bytesRead < 0 && !stopped.get()) {
+                    Log.e(TAG, "AudioRecord returned error $bytesRead")
+                    stopAsync("camera_error")
+                    return
                 }
-            } else if (bytesRead < 0 && !stopped.get()) {
-                Log.e(TAG, "AudioRecord returned error $bytesRead")
-                stopAsync("camera_error")
-                return
             }
 
-            while (!stopped.get()) {
+            while (!stopped.get() || draining.get()) {
                 val outIdx = try {
-                    codec.dequeueOutputBuffer(info, 0L)
+                    codec.dequeueOutputBuffer(info, if (eosQueued) 10_000L else 0L)
                 } catch (e: Exception) {
-                    if (!stopped.get()) {
+                    if (!stopped.get() && !draining.get()) {
                         Log.e(TAG, "Audio encoder dequeueOutput failed", e)
                         stopAsync("camera_error")
                     }
@@ -1765,6 +1948,7 @@ class MediaStreamer(
                 if (outIdx == MediaCodec.INFO_TRY_AGAIN_LATER) break
                 if (outIdx == MediaCodec.INFO_OUTPUT_FORMAT_CHANGED) continue
                 if (outIdx >= 0) {
+                    val isEos = (info.flags and MediaCodec.BUFFER_FLAG_END_OF_STREAM) != 0
                     try {
                         val outBuf = codec.getOutputBuffer(outIdx)
                         val isConfig = (info.flags and MediaCodec.BUFFER_FLAG_CODEC_CONFIG) != 0
@@ -1776,16 +1960,23 @@ class MediaStreamer(
                             outBuf.limit(info.offset + info.size)
                             outBuf.get(packet, adts.size, info.size)
 
-                            val ptsUs = audioStartOffsetUs +
-                                (emittedAacFrames * Protocol.AAC_FRAME_SAMPLES * 1_000_000L) / Protocol.AUDIO_SAMPLE_RATE
-                            emittedAacFrames += 1L
+                            val rawPts = if (info.presentationTimeUs >= 0L) {
+                                info.presentationTimeUs
+                            } else {
+                                val baseUs = if (audioOriginUs >= 0L) audioOriginUs else audioStartOffsetUs
+                                baseUs + (capturedSamples * 1_000_000L) / Protocol.AUDIO_SAMPLE_RATE
+                            }
+                            val ptsUs = max(lastEmittedAudioPtsUs + 1L, rawPts)
+                            lastEmittedAudioPtsUs = ptsUs
+                            lastAudioPtsUsRef.set(ptsUs)
 
-                            if (!stopped.get()) {
+                            if (mediaEnabled.get() && (!stopped.get() || draining.get())) {
+                                emittedAudioFrames.incrementAndGet()
                                 onFrame(Protocol.MSG_AUDIO, ptsUs, packet)
                             }
                         }
                     } catch (e: Exception) {
-                        if (!stopped.get()) {
+                        if (!stopped.get() && !draining.get()) {
                             Log.e(TAG, "Failed emitting audio frame", e)
                             stopAsync("camera_error")
                         }
@@ -1795,6 +1986,10 @@ class MediaStreamer(
                             codec.releaseOutputBuffer(outIdx, false)
                         } catch (_: Exception) {
                         }
+                    }
+                    if (isEos) {
+                        eosReceived = true
+                        return
                     }
                 }
             }
@@ -1922,6 +2117,7 @@ class MediaStreamer(
         private const val TAG = "MediaStreamer"
         private const val EGL_RECORDABLE_ANDROID = 0x3142
         private const val TEST_DURATION_NS = 4_200_000_000L
+        private const val EOS_DRAIN_DEADLINE_MS = 1_500L
 
         internal const val VERTEX_SHADER = """
             uniform mat4 uMVPMatrix;

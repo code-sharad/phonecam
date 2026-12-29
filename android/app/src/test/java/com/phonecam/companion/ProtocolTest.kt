@@ -224,12 +224,12 @@ class ProtocolTest {
         assertEquals(0, Protocol.mapDeviceOrientationToRotation(-1, 0))
         assertEquals(180, Protocol.mapDeviceOrientationToRotation(-1, 180))
 
-        // Cardinal mappings (device orientation + 90 deg -> PhoneCam upright angle).
+        // Cardinal mappings ((90 - deviceOrientation) mod 360 -> PhoneCam upright angle).
         assertEquals(90, Protocol.mapDeviceOrientationToRotation(0, 0))     // portrait upright
         assertEquals(90, Protocol.mapDeviceOrientationToRotation(355, 0))   // wrap near 0
-        assertEquals(180, Protocol.mapDeviceOrientationToRotation(90, 0))   // landscape top-right
+        assertEquals(0, Protocol.mapDeviceOrientationToRotation(90, 90))    // landscape top-RIGHT (left edge up)
         assertEquals(270, Protocol.mapDeviceOrientationToRotation(180, 0))  // portrait upside-down
-        assertEquals(0, Protocol.mapDeviceOrientationToRotation(270, 90))   // landscape top-left
+        assertEquals(180, Protocol.mapDeviceOrientationToRotation(270, 90)) // landscape top-LEFT (right edge up)
 
         // Diagonal deadbands (29..61, 119..151, 209..241, 299..331) retain current rotation.
         assertEquals(0, Protocol.mapDeviceOrientationToRotation(45, 0))

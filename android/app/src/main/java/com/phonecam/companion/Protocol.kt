@@ -212,9 +212,9 @@ object Protocol {
         ((a % 180) + 180) % 180 == ((b % 180) + 180) % 180
 
     /**
-     * Maps Android OrientationEventListener degrees (0=portrait upright, 90=left edge up,
-     * 180=upside down, 270=right edge up; -1=unknown) into PhoneCam rotation (0=landscape
-     * top-left, 90=portrait upright, 180=landscape top-right, 270=portrait upside-down)
+     * Maps Android OrientationEventListener degrees (0=portrait upright, 90=left edge up / top-RIGHT,
+     * 180=upside down, 270=right edge up / top-LEFT; -1=unknown) into PhoneCam rotation (0=landscape
+     * top-RIGHT, 90=portrait upright, 180=landscape top-LEFT, 270=portrait upside-down)
      * using a +/-28 degree acceptance window around each cardinal angle to avoid jitter.
      */
     fun mapDeviceOrientationToRotation(orientationDeg: Int, currentRotation: Int): Int {
@@ -227,7 +227,7 @@ object Protocol {
             norm in 242..298 -> 270
             else -> return currentRotation
         }
-        return (cardinal + 90) % 360
+        return (90 - cardinal + 360) % 360
     }
 
     /**

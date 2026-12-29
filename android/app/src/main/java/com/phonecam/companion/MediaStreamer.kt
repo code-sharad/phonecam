@@ -131,9 +131,9 @@ object MediaTransform {
         val reqRot = normalizeRotation(requestedRotation)
         // When SurfaceTexture has already rotated the landscape sensor buffer into upright
         // portrait logical (u, v) space (as verified empirically on Samsung Galaxy M56 Camera2):
-        //   reqRot == 0   (1920x1080) -> displayRotDeg = 90  (full-frame 16:9 landscape, top-LEFT)
+        //   reqRot == 0   (1920x1080) -> displayRotDeg = 90  (full-frame 16:9 landscape, top-RIGHT / left edge UP)
         //   reqRot == 90  (1080x1920) -> displayRotDeg = 0   (full-frame 9:16 portrait, upright)
-        //   reqRot == 180 (1920x1080) -> displayRotDeg = 270 (full-frame 16:9 landscape, top-RIGHT)
+        //   reqRot == 180 (1920x1080) -> displayRotDeg = 270 (full-frame 16:9 landscape, top-LEFT / right edge UP)
         //   reqRot == 270 (1080x1920) -> displayRotDeg = 180 (full-frame 9:16 portrait, upside-down)
         // Every rotation uses 100% of the sensor FOV (scale = 1.0, zero crop, zero stretch).
         // When stMatrix does not swap axes (raw landscape logical space), apply reqRot directly.

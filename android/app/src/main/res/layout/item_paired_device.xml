@@ -49,6 +49,6 @@
         android:stateListAnimator="@null"
         android:text="@string/action_unpair"
         android:textAllCaps="false"
-        android:textColor="@color/text_primary"
+        android:textColor="@color/danger_text"
         android:textSize="12sp" />
 </LinearLayout>

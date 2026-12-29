@@ -4,6 +4,6 @@
     <solid android:color="@color/status_live_bg" />
     <stroke
         android:width="1dp"
-        android:color="#557CC99C" />
-    <corners android:radius="999dp" />
+        android:color="@color/status_live_border" />
+    <corners android:radius="0dp" />
 </shape>

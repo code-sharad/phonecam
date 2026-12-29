@@ -104,6 +104,10 @@
     <string name="hotspot_tip">Works on Mobile Hotspot and Wi-Fi — no USB debugging needed.</string>
     <string name="label_pairing">Pair New Laptop</string>
     <string name="label_paired_laptops">Paired Laptops</string>
+    <string name="label_appearance">Appearance</string>
+    <string name="theme_system">System</string>
+    <string name="theme_light">Light</string>
+    <string name="theme_dark">Dark</string>
     <string name="paired_empty">No laptops paired yet. Pair once using a 6-digit code.</string>
     <string name="action_start_server">Start listening</string>
     <string name="action_stop_server">Stop</string>

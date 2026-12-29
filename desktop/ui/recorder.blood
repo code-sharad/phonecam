@@ -15,9 +15,11 @@ namespace phonecam
     CamRotate(u64), CamAutoRotate(bool)
     CamFocus(f32, f32), CamFocusReset, CamReset
     CamLookPreset(str), CamLookIntensity(f32), CamLookWarmth(f32), CamLookBrightness(f32), CamLookVignette(f32), CamLookReset
+    ToggleTheme
 }
 struct State {
     link: Link
+    light_mode: bool = true
     front: bool = false
     rotation: u64 = 0
     rear_rotation: u64 = 0
@@ -187,6 +189,26 @@ fn save_settings(dir: str, text: str) -> bool needs { std.sys.Fs } {
         std.sys.Fs.write_atomic("$dir/preferences", std.bytes.of_str(text))?
         true
     } catch { std.sys.IoError { .. } => false }
+}
+
+fn load_theme(mut s: State, dir: str) needs { std.sys.Fs } {
+    try {
+        if std.sys.Fs.exists("$dir/theme")? {
+            let val = std.sys.Fs.read_text("$dir/theme")?.trim().clone()
+            s.light_mode = val != "dark"
+        }
+    } catch {
+        std.sys.IoError { .. } => {}
+        std.Malformed { .. } => {}
+    }
+}
+
+fn save_theme(dir: str, light_mode: bool) needs { std.sys.Fs } {
+    let val = if light_mode { "light" } else { "dark" }
+    try {
+        std.sys.Fs.make_dir_all(dir)?
+        std.sys.Fs.write_atomic("$dir/theme", std.bytes.of_str(val))?
+    } catch { std.sys.IoError { .. } => {} }
 }
 
 fn editable(s: State) -> bool {
@@ -900,6 +922,7 @@ fn update(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>, mut child: Option
           mut conn_child: Option<std.sys.IoChild>) needs { std.sys.Process } {
     match msg {
         .Ignore => {}
+        .ToggleTheme => { s.light_mode = !s.light_mode }
         .Quit => {
             if s.sheet { close_sheet(mut s) } else { cmds.quit() }
         }

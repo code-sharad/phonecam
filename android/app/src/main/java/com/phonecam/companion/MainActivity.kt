@@ -43,6 +43,7 @@ import android.widget.Toast
 import androidx.activity.OnBackPressedCallback
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.appcompat.app.AppCompatActivity
+import androidx.appcompat.app.AppCompatDelegate
 import androidx.appcompat.widget.SwitchCompat
 import androidx.core.content.ContextCompat
 import androidx.core.view.ViewCompat
@@ -73,11 +74,12 @@ class MainActivity : AppCompatActivity() {
 
     // Top bar & chrome
     private lateinit var topBar: View
-    private lateinit var statusDot: View
-    private lateinit var statusText: TextView
     private lateinit var btnDimScreen: ImageButton
     private lateinit var btnToggleServerTop: Button
     private lateinit var errorBanner: TextView
+    private lateinit var btnThemeSystem: TextView
+    private lateinit var btnThemeLight: TextView
+    private lateinit var btnThemeDark: TextView
 
     // Tab containers & bottom nav
     private lateinit var studioTabContainer: View
@@ -135,7 +137,6 @@ class MainActivity : AppCompatActivity() {
     private lateinit var adjustTrayContent: View
 
     // Camera tray controls
-    private lateinit var controlsStatusBadge: TextView
     private lateinit var controlsInteractiveGroup: View
     private lateinit var btnZoom05: Button
     private lateinit var btnZoom1: Button
@@ -282,10 +283,11 @@ class MainActivity : AppCompatActivity() {
     }
 
     override fun onCreate(savedInstanceState: Bundle?) {
+        prefs = getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+        applySavedNightMode()
         super.onCreate(savedInstanceState)
         setContentView(R.layout.activity_main)
 
-        prefs = getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
         gridEnabled = prefs.getBoolean(PREF_GRID_ENABLED, false)
         localLookParams = loadLookParamsFromPrefs()
         touchSlop = ViewConfiguration.get(this).scaledTouchSlop
@@ -304,6 +306,7 @@ class MainActivity : AppCompatActivity() {
         // Restore saved preferences into UI controls
         gridOverlayView.visibility = if (gridEnabled) View.VISIBLE else View.GONE
         btnGrid.isSelected = gridEnabled
+        updateThemeSelectorUi()
         updatePreviewToggleUi()
         renderLookUi(localLookParams)
 
@@ -388,11 +391,12 @@ class MainActivity : AppCompatActivity() {
 
     private fun bindViews() {
         topBar = findViewById(R.id.topBar)
-        statusDot = findViewById(R.id.statusDot)
-        statusText = findViewById(R.id.statusText)
         btnDimScreen = findViewById(R.id.btnDimScreen)
         btnToggleServerTop = findViewById(R.id.btnToggleServerTop)
         errorBanner = findViewById(R.id.errorBanner)
+        btnThemeSystem = findViewById(R.id.btnThemeSystem)
+        btnThemeLight = findViewById(R.id.btnThemeLight)
+        btnThemeDark = findViewById(R.id.btnThemeDark)
 
         studioTabContainer = findViewById(R.id.studioTabContainer)
         connectTabContainer = findViewById(R.id.connectTabContainer)
@@ -440,7 +444,6 @@ class MainActivity : AppCompatActivity() {
         cameraTrayContent = findViewById(R.id.cameraTrayContent)
         adjustTrayContent = findViewById(R.id.adjustTrayContent)
 
-        controlsStatusBadge = findViewById(R.id.controlsStatusBadge)
         controlsInteractiveGroup = findViewById(R.id.controlsInteractiveGroup)
         btnZoom05 = findViewById(R.id.btnZoom05)
         btnZoom1 = findViewById(R.id.btnZoom1)
@@ -968,6 +971,10 @@ class MainActivity : AppCompatActivity() {
         }
         dimOverlay.setOnClickListener { setDimmed(false) }
 
+        btnThemeSystem.setOnClickListener { setUiThemeMode(THEME_MODE_SYSTEM) }
+        btnThemeLight.setOnClickListener { setUiThemeMode(THEME_MODE_LIGHT) }
+        btnThemeDark.setOnClickListener { setUiThemeMode(THEME_MODE_DARK) }
+
         autoListenRow.setOnClickListener {
             switchAutoListen.isChecked = !switchAutoListen.isChecked
         }
@@ -1168,34 +1175,15 @@ class MainActivity : AppCompatActivity() {
             holdCompareText.setText(R.string.viewfinder_compare_label)
         }
 
-        // Top bar compact status pill
-        setTextIfChanged(
-            statusText,
-            when {
-                state.streaming -> getString(R.string.status_pill_live)
-                state.running -> getString(R.string.status_pill_listening)
-                else -> getString(R.string.status_pill_stopped)
-            },
-        )
-        val dotColor = ContextCompat.getColor(
-            this,
-            when {
-                state.streaming -> R.color.status_live
-                state.running -> R.color.status_listening
-                else -> R.color.status_idle
-            },
-        )
-        statusDot.background?.mutate()?.setTint(dotColor)
-
         // Top bar + Connect tab Start / Stop buttons
         if (state.running) {
             setTextResIfChanged(btnToggleServerTop, R.string.action_top_stop)
             setBgResIfChanged(btnToggleServerTop, R.drawable.bg_top_pill_stop)
-            setTextColorIfChanged(btnToggleServerTop, ContextCompat.getColor(this, R.color.text_primary))
+            setTextColorIfChanged(btnToggleServerTop, ContextCompat.getColor(this, R.color.danger_text))
 
             setTextResIfChanged(btnToggleServer, R.string.action_stop_server)
             setBgResIfChanged(btnToggleServer, R.drawable.bg_button_danger)
-            setTextColorIfChanged(btnToggleServer, ContextCompat.getColor(this, R.color.text_primary))
+            setTextColorIfChanged(btnToggleServer, ContextCompat.getColor(this, R.color.danger_text))
         } else {
             setTextResIfChanged(btnToggleServerTop, R.string.action_top_start)
             setBgResIfChanged(btnToggleServerTop, R.drawable.bg_top_pill_start)
@@ -1556,24 +1544,6 @@ class MainActivity : AppCompatActivity() {
         val videoActive = isVideoStreaming(state)
         controlsInteractiveGroup.alpha = if (videoActive) 1.0f else 0.45f
 
-        when {
-            videoActive -> {
-                controlsStatusBadge.setText(R.string.controls_badge_live)
-                controlsStatusBadge.setBackgroundResource(R.drawable.bg_badge_live)
-                controlsStatusBadge.setTextColor(ContextCompat.getColor(this, R.color.status_live))
-            }
-            state.streaming -> {
-                controlsStatusBadge.setText(R.string.controls_badge_audio)
-                controlsStatusBadge.setBackgroundResource(R.drawable.bg_badge_muted)
-                controlsStatusBadge.setTextColor(ContextCompat.getColor(this, R.color.text_secondary))
-            }
-            else -> {
-                controlsStatusBadge.setText(R.string.controls_badge_idle)
-                controlsStatusBadge.setBackgroundResource(R.drawable.bg_badge_muted)
-                controlsStatusBadge.setTextColor(ContextCompat.getColor(this, R.color.text_secondary))
-            }
-        }
-
         // Zoom
         val minZ = state.minZoom.coerceAtLeast(0.1f)
         val maxZ = state.maxZoom.coerceAtLeast(minZ)
@@ -1809,12 +1779,38 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
+    private fun applySavedNightMode() {
+        val mode = when (prefs.getString(PREF_THEME_MODE, THEME_MODE_SYSTEM)) {
+            THEME_MODE_LIGHT -> AppCompatDelegate.MODE_NIGHT_NO
+            THEME_MODE_DARK -> AppCompatDelegate.MODE_NIGHT_YES
+            else -> AppCompatDelegate.MODE_NIGHT_FOLLOW_SYSTEM
+        }
+        AppCompatDelegate.setDefaultNightMode(mode)
+    }
+
+    private fun setUiThemeMode(mode: String) {
+        prefs.edit().putString(PREF_THEME_MODE, mode).apply()
+        updateThemeSelectorUi()
+        applySavedNightMode()
+    }
+
+    private fun updateThemeSelectorUi() {
+        val current = prefs.getString(PREF_THEME_MODE, THEME_MODE_SYSTEM)
+        btnThemeSystem.isSelected = current != THEME_MODE_LIGHT && current != THEME_MODE_DARK
+        btnThemeLight.isSelected = current == THEME_MODE_LIGHT
+        btnThemeDark.isSelected = current == THEME_MODE_DARK
+    }
+
     private fun dp(value: Int): Int = (value * resources.displayMetrics.density).roundToInt()
 
     companion object {
         private const val PREFS_NAME = "phonecam_prefs"
         private const val PREF_AUTO_LISTEN = "auto_listen"
         private const val PREF_GRID_ENABLED = "grid_enabled"
+        private const val PREF_THEME_MODE = "ui_theme_mode"
+        private const val THEME_MODE_SYSTEM = "system"
+        private const val THEME_MODE_LIGHT = "light"
+        private const val THEME_MODE_DARK = "dark"
         private const val KEY_LOOK_PRESET = "look_preset"
         private const val KEY_LOOK_INTENSITY = "look_intensity"
         private const val KEY_LOOK_BRIGHTNESS = "look_brightness"
@@ -1928,7 +1924,7 @@ class FocusReticleView(context: Context) : View(context) {
         val r = baseRadius * scale
         paint.alpha = (ringAlpha * 255).toInt().coerceIn(0, 255)
         rect.set(focusX - r, focusY - r, focusX + r, focusY + r)
-        canvas.drawRoundRect(rect, cornerRadius, cornerRadius, paint)
+        canvas.drawRect(rect, paint)
 
         val dot = density * 2.2f
         canvas.drawCircle(focusX, focusY, dot, paint)

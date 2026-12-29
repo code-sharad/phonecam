@@ -338,6 +338,7 @@ pub fn main() -> u8 {
         let base = std.sys.Env.var("XDG_STATE_HOME") ?? "$home/.local/state"
         let dir = "$base/phonecam"
         load_settings(mut s, dir)
+        load_theme(mut s, dir)
         if s.vcam { s.vcam_dev = detect_vcam() }
         if s.transport == .Companion {
             let (paired, name) = detect_companion_status()
@@ -386,6 +387,7 @@ pub fn main() -> u8 {
         defer { if move child is .Some(c) { finish(move c) } }
         defer { if move conn_child is .Some(c) { c.abort() } }
         let saved = preferences(s)
+        let saved_light = s.light_mode
         let r = ui.app.Runner.open<ui.app.Main, Msg>()
         defer r.close()
         let booted = false
@@ -410,6 +412,10 @@ pub fn main() -> u8 {
             if current != saved {
                 saved = current.clone()
                 if !save_settings(dir, current) { s.notice = "Could not save preferences." }
+            }
+            if s.light_mode != saved_light {
+                saved_light = s.light_mode
+                save_theme(dir, s.light_mode)
             }
             update_image(mut r, mut s)
         }

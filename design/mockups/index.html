@@ -1,0 +1,2393 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<title>PhoneCam — UI Redesign Mockup Variants</title>
+<style>
+  /* Host-safe shell: NO background, NO outer card/border/padding on html, body, or .root */
+  :root {
+    --font-ui: var(--font-sans, Inter, ui-sans-serif, system-ui, -apple-system, sans-serif);
+    --font-code: var(--font-mono, ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace);
+    --font-serif-accent: 'Instrument Serif', 'Iowan Old Style', 'Palatino Linotype', Georgia, serif;
+    --ui-fg: var(--foreground, #14171c);
+    --ui-muted: var(--muted-foreground, #646b75);
+    --ui-surface: var(--card, rgba(127,127,127,0.08));
+    --ui-border: var(--border, rgba(127,127,127,0.22));
+    --ui-primary: var(--primary, #1259bc);
+    --ui-primary-fg: var(--primary-foreground, #ffffff);
+  }
+  * { box-sizing: border-box; }
+  html, body {
+    margin: 0;
+    padding: 0;
+    font-family: var(--font-ui);
+    color: var(--ui-fg);
+    -webkit-font-smoothing: antialiased;
+  }
+  button {
+    font-family: inherit;
+    cursor: pointer;
+    border: none;
+    background: none;
+    color: inherit;
+    padding: 0;
+  }
+  button:focus-visible {
+    outline: 2px solid var(--ui-primary);
+    outline-offset: 2px;
+  }
+  .root {
+    width: 100%;
+    max-width: 728px;
+    margin: 0 auto;
+    display: flex;
+    flex-direction: column;
+    gap: 12px;
+  }
+
+  /* ---- Switcher Toolbar (minimal, directly on thread background) ---- */
+  .toolbar {
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+  }
+  .toolbar-row {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 6px;
+    justify-content: space-between;
+  }
+  .seg {
+    display: inline-flex;
+    flex-wrap: wrap;
+    gap: 2px;
+    padding: 3px;
+    border-radius: 10px;
+    background: var(--ui-surface);
+    border: 1px solid var(--ui-border);
+  }
+  .seg button {
+    font-size: 11.5px;
+    font-weight: 560;
+    padding: 5px 10px;
+    border-radius: 7px;
+    color: var(--ui-muted);
+    transition: background .15s, color .15s;
+    white-space: nowrap;
+  }
+  .seg button:hover { color: var(--ui-fg); }
+  .seg button.active {
+    background: var(--ui-primary);
+    color: var(--ui-primary-fg);
+  }
+  .sub-seg {
+    display: inline-flex;
+    flex-wrap: wrap;
+    gap: 4px;
+    align-items: center;
+  }
+  .pill-btn {
+    font-size: 11px;
+    font-weight: 560;
+    padding: 4px 9px;
+    border-radius: 999px;
+    border: 1px solid var(--ui-border);
+    color: var(--ui-muted);
+    background: transparent;
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+    white-space: nowrap;
+    transition: all .15s;
+  }
+  .pill-btn:hover { color: var(--ui-fg); border-color: var(--ui-fg); }
+  .pill-btn.active {
+    background: var(--ui-fg);
+    color: var(--background, #fff);
+    border-color: var(--ui-fg);
+  }
+  .pill-swatch {
+    width: 8px;
+    height: 8px;
+    border-radius: 50%;
+    border: 1px solid rgba(128,128,128,0.35);
+    flex: none;
+  }
+  .hint-line {
+    font-size: 11px;
+    color: var(--ui-muted);
+    line-height: 1.4;
+  }
+  .divider-label {
+    font-size: 10px;
+    font-weight: 650;
+    letter-spacing: 0.06em;
+    text-transform: uppercase;
+    color: var(--ui-muted);
+    margin-right: 2px;
+  }
+
+  /* ---- Variant Theme Tokens ---- */
+  /* A: Broadcast Pro — Matte obsidian hardware field monitor */
+  .theme-pro {
+    --bg: #0b0c0e;
+    --bg-chrome: #111317;
+    --card: #16191f;
+    --card-2: #1e222a;
+    --stage: #050607;
+    --border: #2a2f3a;
+    --border-strong: #3d4554;
+    --fg: #f3f5f8;
+    --muted: #8b94a5;
+    --dim: #5d6676;
+    --accent: #56ccf2;
+    --accent-fg: #06141c;
+    --accent-soft: rgba(86, 204, 242, 0.14);
+    --accent-border: rgba(86, 204, 242, 0.45);
+    --tally: #ff4f3a;
+    --tally-fg: #ffffff;
+    --tally-soft: rgba(255, 79, 58, 0.16);
+    --ok: #3dd68c;
+    --ok-soft: rgba(61, 214, 140, 0.15);
+    --warn: #f5b546;
+    --r-card: 6px;
+    --r-ctrl: 4px;
+    --r-pill: 4px;
+    --shadow: none;
+    --brand-font: var(--font-ui);
+    --brand-style: normal;
+    --brand-weight: 700;
+    --brand-track: -0.02em;
+    --label-case: uppercase;
+    --label-track: 0.08em;
+    --bezel: #1d2026;
+    --backdrop-stage: linear-gradient(135deg, #171a20, #0c0e12);
+    --toggle-on-bg: rgba(86, 204, 242, 0.18);
+    --toggle-on-fg: #8ce0fc;
+  }
+
+  /* B: Daylight Studio — Light sky paper + cobalt + Instrument Serif (matches site/) */
+  .theme-daylight {
+    --bg: #f3f7fc;
+    --bg-chrome: #ffffff;
+    --card: #ffffff;
+    --card-2: #edf3fa;
+    --stage: #0e1d30;
+    --border: #d5e1ee;
+    --border-strong: #b7cade;
+    --fg: #10233d;
+    --muted: #50657d;
+    --dim: #7b8fa6;
+    --accent: #1259bc;
+    --accent-fg: #f7fbff;
+    --accent-soft: #e6f0fc;
+    --accent-border: #8fb8ea;
+    --tally: #ff5b32;
+    --tally-fg: #ffffff;
+    --tally-soft: rgba(255, 91, 50, 0.12);
+    --ok: #15803d;
+    --ok-soft: #e5f6ec;
+    --warn: #b45309;
+    --r-card: 14px;
+    --r-ctrl: 999px;
+    --r-pill: 999px;
+    --shadow: 0 2px 10px rgba(16, 35, 61, 0.06);
+    --brand-font: var(--font-serif-accent);
+    --brand-style: italic;
+    --brand-weight: 400;
+    --brand-track: -0.02em;
+    --label-case: none;
+    --label-track: 0em;
+    --bezel: #dce6f1;
+    --backdrop-stage: linear-gradient(145deg, #d7ebfc 0%, #eff6fd 58%, #e2eefb 100%);
+    --toggle-on-bg: #1259bc;
+    --toggle-on-fg: #ffffff;
+  }
+
+  /* C: Warm Cinema — Refined espresso-dark + champagne peach */
+  .theme-warm {
+    --bg: #0f0e10;
+    --bg-chrome: #161518;
+    --card: #1c1a1e;
+    --card-2: #262328;
+    --stage: #080708;
+    --border: rgba(255, 240, 232, 0.09);
+    --border-strong: rgba(255, 240, 232, 0.18);
+    --fg: #f5efeb;
+    --muted: #a49c98;
+    --dim: #6f6865;
+    --accent: #f0cfc1;
+    --accent-fg: #1d1512;
+    --accent-soft: rgba(240, 207, 193, 0.14);
+    --accent-border: rgba(240, 207, 193, 0.42);
+    --tally: #ff7e74;
+    --tally-fg: #241211;
+    --tally-soft: rgba(255, 126, 116, 0.16);
+    --ok: #84d6a8;
+    --ok-soft: rgba(132, 214, 168, 0.15);
+    --warn: #f2be6b;
+    --r-card: 16px;
+    --r-ctrl: 10px;
+    --r-pill: 999px;
+    --shadow: inset 0 1px 0 rgba(255, 255, 255, 0.05);
+    --brand-font: var(--font-ui);
+    --brand-style: normal;
+    --brand-weight: 620;
+    --brand-track: -0.03em;
+    --label-case: none;
+    --label-track: 0.01em;
+    --bezel: #272429;
+    --backdrop-stage: radial-gradient(circle at 20% 20%, #2c211f 0%, #141214 68%);
+    --toggle-on-bg: #f0cfc1;
+    --toggle-on-fg: #1d1512;
+  }
+
+  /* D: Swiss Utility (Light) — Warm stone + obsidian stage + safety orange */
+  .theme-swiss {
+    --bg: #ecebe6;
+    --bg-chrome: #e4e2dc;
+    --card: #f6f5f1;
+    --card-2: #e2e0d9;
+    --stage: #111111;
+    --border: #c9c6bc;
+    --border-strong: #171717;
+    --fg: #141414;
+    --muted: #585650;
+    --dim: #838077;
+    --accent: #141414;
+    --accent-fg: #f6f5f1;
+    --accent-soft: rgba(20, 20, 20, 0.08);
+    --accent-border: #141414;
+    --tally: #ff551a;
+    --tally-fg: #ffffff;
+    --tally-soft: rgba(255, 85, 26, 0.12);
+    --ok: #1b6e42;
+    --ok-soft: rgba(27, 110, 66, 0.12);
+    --warn: #b85d00;
+    --r-card: 0px;
+    --r-ctrl: 0px;
+    --r-pill: 0px;
+    --shadow: none;
+    --brand-font: var(--font-ui);
+    --brand-style: normal;
+    --brand-weight: 800;
+    --brand-track: -0.04em;
+    --label-case: uppercase;
+    --label-track: 0.09em;
+    --bezel: #222220;
+    --backdrop-stage: linear-gradient(135deg, #dcdad2 0%, #eae8e2 100%);
+    --toggle-on-bg: #ff551a;
+    --toggle-on-fg: #ffffff;
+  }
+
+  /* D: Swiss Utility (Dark) — Matte carbon + pitch-black stage + safety orange */
+  .theme-swiss.swiss-dark {
+    --bg: #111110;
+    --bg-chrome: #181816;
+    --card: #1d1d1b;
+    --card-2: #282825;
+    --stage: #050505;
+    --border: #343430;
+    --border-strong: #ecebe6;
+    --fg: #f2f1ec;
+    --muted: #a1a098;
+    --dim: #6f6e67;
+    --accent: #f2f1ec;
+    --accent-fg: #111110;
+    --accent-soft: rgba(242, 241, 236, 0.12);
+    --accent-border: #f2f1ec;
+    --tally: #ff551a;
+    --tally-fg: #ffffff;
+    --tally-soft: rgba(255, 85, 26, 0.18);
+    --ok: #3dbb78;
+    --ok-soft: rgba(61, 187, 120, 0.15);
+    --warn: #f2a93b;
+    --bezel: #2a2a27;
+    --backdrop-stage: linear-gradient(135deg, #090908 0%, #1a1a17 100%);
+    --toggle-on-bg: #ff551a;
+    --toggle-on-fg: #ffffff;
+  }
+
+  /* ---- Overview 2x2 Grid ---- */
+  .overview-grid {
+    display: grid;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: 12px;
+  }
+  @media (max-width: 600px) {
+    .overview-grid { grid-template-columns: minmax(0, 1fr); }
+  }
+  .ov-card {
+    border-radius: 14px;
+    border: 1px solid var(--ui-border);
+    background: var(--ui-surface);
+    overflow: hidden;
+    display: flex;
+    flex-direction: column;
+    text-align: left;
+    transition: transform .15s, border-color .15s;
+  }
+  .ov-card:hover {
+    transform: translateY(-1px);
+    border-color: var(--ui-primary);
+  }
+  .ov-stage {
+    position: relative;
+    height: 196px;
+    padding: 14px 12px 10px;
+    background: var(--backdrop-stage);
+    display: flex;
+    align-items: center;
+    justify-content: flex-start;
+    overflow: hidden;
+    border-bottom: 1px solid var(--ui-border);
+  }
+  .ov-laptop {
+    width: 248px;
+    height: 164px;
+    background: var(--bg);
+    color: var(--fg);
+    border-radius: calc(var(--r-card) * 0.8 + 2px);
+    border: 1px solid var(--border);
+    box-shadow: 0 12px 28px rgba(0,0,0,0.22);
+    display: flex;
+    flex-direction: column;
+    overflow: hidden;
+    flex: none;
+  }
+  .ov-lap-top {
+    height: 22px;
+    background: var(--bg-chrome);
+    border-bottom: 1px solid var(--border);
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    padding: 0 12px 0 8px;
+    font-size: 9px;
+  }
+  .ov-lap-brand {
+    font-family: var(--brand-font);
+    font-style: var(--brand-style);
+    font-weight: var(--brand-weight);
+    letter-spacing: var(--brand-track);
+    font-size: 11px;
+  }
+  .ov-lap-body {
+    flex: 1;
+    display: grid;
+    grid-template-columns: 1.38fr 1fr;
+    gap: 5px;
+    padding: 6px;
+    min-height: 0;
+  }
+  .ov-cam {
+    position: relative;
+    border-radius: var(--r-card);
+    overflow: hidden;
+    background: var(--stage);
+    border: 1px solid var(--border);
+    display: flex;
+    flex-direction: column;
+  }
+  .ov-cam img {
+    width: 100%;
+    height: 100%;
+    object-fit: cover;
+    display: block;
+  }
+  .ov-ctrl {
+    background: var(--card);
+    border: 1px solid var(--border);
+    border-radius: var(--r-card);
+    padding: 5px;
+    display: flex;
+    flex-direction: column;
+    gap: 4px;
+    overflow: hidden;
+  }
+  .ov-mini-row {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 3px;
+    font-size: 7px;
+    color: var(--muted);
+  }
+  .ov-mini-chips {
+    display: flex;
+    gap: 2px;
+  }
+  .ov-mini-chip {
+    padding: 2px 4px;
+    border-radius: var(--r-ctrl);
+    font-size: 6.5px;
+    font-weight: 650;
+    background: var(--card-2);
+    color: var(--fg);
+    border: 1px solid var(--border);
+  }
+  .ov-mini-chip.on {
+    background: var(--accent);
+    color: var(--accent-fg);
+    border-color: var(--accent);
+  }
+  .ov-mini-chip.rec {
+    background: var(--tally);
+    color: var(--tally-fg);
+    border-color: var(--tally);
+  }
+  .ov-mini-meter {
+    display: flex;
+    gap: 1.5px;
+    height: 6px;
+    align-items: center;
+  }
+  .ov-mini-meter span {
+    flex: 1;
+    height: 100%;
+    border-radius: 1px;
+    background: var(--card-2);
+  }
+  .ov-mini-meter span.g { background: var(--ok); }
+  .ov-mini-meter span.w { background: var(--warn); }
+  .ov-mini-meter span.r { background: var(--tally); }
+  .ov-mini-btn {
+    margin-top: auto;
+    height: 17px;
+    border-radius: var(--r-ctrl);
+    background: var(--tally);
+    color: var(--tally-fg);
+    font-size: 7px;
+    font-weight: 700;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    gap: 3px;
+  }
+  .ov-phone {
+    position: absolute;
+    right: 10px;
+    bottom: 10px;
+    width: 78px;
+    height: 160px;
+    background: var(--bg);
+    color: var(--fg);
+    border-radius: 14px;
+    border: 3px solid var(--bezel);
+    box-shadow: 0 12px 26px rgba(0,0,0,0.34);
+    overflow: hidden;
+    display: flex;
+    flex-direction: column;
+    padding: 5px 4px 4px;
+    gap: 4px;
+  }
+  .ov-phone-notch {
+    width: 24px;
+    height: 3px;
+    border-radius: 99px;
+    background: var(--border-strong);
+    margin: 0 auto 1px;
+    flex: none;
+  }
+  .ov-phone-vf {
+    position: relative;
+    height: 62px;
+    border-radius: calc(var(--r-card) * 0.6 + 2px);
+    overflow: hidden;
+    background: var(--stage);
+    flex: none;
+  }
+  .ov-phone-vf img {
+    width: 100%;
+    height: 100%;
+    object-fit: cover;
+    display: block;
+  }
+  .ov-phone-looks {
+    display: flex;
+    gap: 3px;
+    flex: none;
+  }
+  .ov-phone-look {
+    flex: 1;
+    height: 14px;
+    border-radius: calc(var(--r-ctrl) * 0.8);
+    border: 1px solid var(--border);
+  }
+  .ov-phone-look.sel {
+    border: 1.5px solid var(--accent);
+  }
+  .ov-phone-tray {
+    flex: 1;
+    background: var(--card);
+    border: 1px solid var(--border);
+    border-radius: calc(var(--r-card) * 0.6 + 1px);
+    padding: 4px;
+    display: flex;
+    flex-direction: column;
+    gap: 4px;
+  }
+  .ov-bar-track {
+    height: 3px;
+    border-radius: 99px;
+    background: var(--card-2);
+    position: relative;
+  }
+  .ov-bar-track i {
+    position: absolute;
+    left: 0; top: 0; bottom: 0;
+    border-radius: 99px;
+    background: var(--accent);
+    display: block;
+  }
+  .ov-phone-nav {
+    height: 14px;
+    display: flex;
+    justify-content: space-around;
+    align-items: center;
+    border-top: 1px solid var(--border);
+    font-size: 6px;
+    color: var(--muted);
+    font-weight: 650;
+    flex: none;
+  }
+  .ov-phone-nav span.on { color: var(--fg); }
+
+  .ov-meta {
+    padding: 10px 12px 11px;
+    display: flex;
+    flex-direction: column;
+    gap: 5px;
+  }
+  .ov-meta-head {
+    display: flex;
+    align-items: center;
+    gap: 7px;
+  }
+  .ov-letter {
+    width: 19px;
+    height: 19px;
+    border-radius: 6px;
+    background: var(--ui-fg);
+    color: var(--background, #fff);
+    font-size: 10.5px;
+    font-weight: 700;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    flex: none;
+  }
+  .ov-title {
+    font-size: 13px;
+    font-weight: 680;
+    letter-spacing: -0.02em;
+  }
+  .ov-swatches {
+    margin-left: auto;
+    display: flex;
+    gap: 3px;
+  }
+  .ov-swatches i {
+    width: 10px;
+    height: 10px;
+    border-radius: 50%;
+    border: 1px solid rgba(128,128,128,0.3);
+    display: block;
+  }
+  .ov-desc {
+    font-size: 11px;
+    color: var(--ui-muted);
+    line-height: 1.4;
+  }
+  .ov-tags {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 4px;
+    margin-top: 2px;
+  }
+  .ov-tag {
+    font-size: 9.5px;
+    font-weight: 560;
+    padding: 2px 6px;
+    border-radius: 999px;
+    border: 1px solid var(--ui-border);
+    color: var(--ui-muted);
+  }
+  .ov-open {
+    margin-left: auto;
+    font-size: 10.5px;
+    font-weight: 640;
+    color: var(--ui-primary);
+  }
+
+  /* ---- Full-Detail Views ---- */
+  .detail-wrap {
+    display: flex;
+    flex-direction: column;
+    gap: 10px;
+  }
+  .page-tabs {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 5px;
+  }
+  .page-tab {
+    font-size: 11px;
+    font-weight: 560;
+    padding: 4px 9px;
+    border-radius: 7px;
+    border: 1px solid var(--ui-border);
+    color: var(--ui-muted);
+    background: transparent;
+  }
+  .page-tab:hover { color: var(--ui-fg); }
+  .page-tab.active {
+    background: var(--ui-surface);
+    color: var(--ui-fg);
+    border-color: var(--ui-fg);
+    font-weight: 650;
+  }
+  .stage-backdrop {
+    border-radius: 16px;
+    padding: 16px 12px;
+    background: var(--backdrop-stage);
+    border: 1px solid var(--ui-border);
+    display: flex;
+    flex-wrap: wrap;
+    gap: 16px;
+    justify-content: center;
+    align-items: flex-start;
+  }
+  .stage-backdrop.tight { padding: 10px 8px; }
+
+  /* ---- Full Phone Device Frame ---- */
+  .phone-shell {
+    width: 304px;
+    max-width: 100%;
+    background: var(--bg);
+    color: var(--fg);
+    border-radius: 34px;
+    border: 6px solid var(--bezel);
+    box-shadow: 0 18px 44px rgba(0,0,0,0.28);
+    overflow: hidden;
+    display: flex;
+    flex-direction: column;
+    position: relative;
+  }
+  .phone-statusbar {
+    height: 22px;
+    padding: 6px 18px 0;
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    font-size: 9.5px;
+    font-weight: 650;
+    font-family: var(--font-code);
+    color: var(--fg);
+    flex: none;
+  }
+  .phone-cam-hole {
+    width: 10px;
+    height: 10px;
+    border-radius: 50%;
+    background: #0a0a0c;
+    border: 1px solid rgba(128,128,128,0.3);
+  }
+  .phone-topbar {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    padding: 6px 13px 7px;
+    flex: none;
+  }
+  .phone-brand {
+    font-family: var(--brand-font);
+    font-style: var(--brand-style);
+    font-weight: var(--brand-weight);
+    letter-spacing: var(--brand-track);
+    font-size: 18px;
+    line-height: 1;
+  }
+  .theme-daylight .phone-brand { font-size: 21px; }
+  .status-pill {
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+    padding: 3px 8px;
+    border-radius: var(--r-pill);
+    background: var(--card-2);
+    border: 1px solid var(--border);
+    font-size: 9.5px;
+    font-weight: 680;
+    color: var(--fg);
+    white-space: nowrap;
+  }
+  .status-pill.live {
+    background: var(--ok-soft);
+    border-color: var(--ok);
+    color: var(--ok);
+  }
+  .status-pill.rec {
+    background: var(--tally-soft);
+    border-color: var(--tally);
+    color: var(--tally);
+  }
+  .status-dot {
+    width: 6px;
+    height: 6px;
+    border-radius: 50%;
+    background: var(--muted);
+    flex: none;
+  }
+  .status-dot.ok { background: var(--ok); }
+  .status-dot.rec { background: var(--tally); }
+  .status-dot.warn { background: var(--warn); }
+  .icon-btn {
+    width: 28px;
+    height: 28px;
+    border-radius: var(--r-ctrl);
+    border: 1px solid var(--border);
+    background: var(--card);
+    color: var(--fg);
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    flex: none;
+  }
+  .icon-btn:hover { border-color: var(--border-strong); }
+  .top-cta {
+    height: 28px;
+    padding: 0 11px;
+    border-radius: var(--r-ctrl);
+    background: var(--accent);
+    color: var(--accent-fg);
+    font-size: 11px;
+    font-weight: 680;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    gap: 4px;
+    white-space: nowrap;
+  }
+  .top-cta.stop {
+    background: var(--tally);
+    color: var(--tally-fg);
+  }
+
+  .phone-body {
+    padding: 2px 11px 10px;
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+    min-height: 448px;
+  }
+  .nudge-banner {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    padding: 7px 10px;
+    border-radius: var(--r-card);
+    background: var(--accent-soft);
+    border: 1px solid var(--accent-border);
+    color: var(--fg);
+    font-size: 10.5px;
+    font-weight: 620;
+    text-align: left;
+  }
+  .viewfinder {
+    position: relative;
+    height: 158px;
+    border-radius: var(--r-card);
+    overflow: hidden;
+    background: var(--stage);
+    border: 1px solid var(--border);
+    cursor: crosshair;
+  }
+  .viewfinder img {
+    width: 100%;
+    height: 100%;
+    object-fit: cover;
+    display: block;
+    transition: filter .18s, transform .2s;
+  }
+  .vf-idle {
+    height: 100%;
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    justify-content: center;
+    gap: 7px;
+    padding: 14px;
+    text-align: center;
+    color: #c8ced6;
+  }
+  .vf-grid {
+    position: absolute;
+    inset: 0;
+    pointer-events: none;
+    background:
+      linear-gradient(to right, transparent 33.1%, rgba(255,255,255,0.28) 33.1%, rgba(255,255,255,0.28) 33.5%, transparent 33.5%, transparent 66.4%, rgba(255,255,255,0.28) 66.4%, rgba(255,255,255,0.28) 66.8%, transparent 66.8%),
+      linear-gradient(to bottom, transparent 33.1%, rgba(255,255,255,0.28) 33.1%, rgba(255,255,255,0.28) 33.5%, transparent 33.5%, transparent 66.4%, rgba(255,255,255,0.28) 66.4%, rgba(255,255,255,0.28) 66.8%, transparent 66.8%);
+  }
+  .vf-brackets {
+    position: absolute;
+    inset: 7px;
+    pointer-events: none;
+    border: 0;
+  }
+  .vf-brackets::before, .vf-brackets::after {
+    content: "";
+    position: absolute;
+    width: 14px; height: 14px;
+    border-color: rgba(255,255,255,0.65);
+    border-style: solid;
+  }
+  .vf-brackets::before { top: 0; left: 0; border-width: 1.5px 0 0 1.5px; }
+  .vf-brackets::after { bottom: 0; right: 0; border-width: 0 1.5px 1.5px 0; }
+  .vf-reticle {
+    position: absolute;
+    width: 30px;
+    height: 30px;
+    margin-left: -15px;
+    margin-top: -15px;
+    border: 1.5px solid #ffd996;
+    border-radius: 50%;
+    box-shadow: 0 0 0 1px rgba(0,0,0,0.45);
+    pointer-events: none;
+  }
+  .theme-pro .vf-reticle { border-radius: 2px; border-color: #56ccf2; }
+  .theme-swiss .vf-reticle { border-radius: 0; border-color: #ff551a; }
+  .vf-badge {
+    position: absolute;
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+    padding: 3px 7px;
+    border-radius: var(--r-pill);
+    background: rgba(10, 12, 16, 0.72);
+    backdrop-filter: blur(8px);
+    border: 1px solid rgba(255,255,255,0.18);
+    color: #fff;
+    font-family: var(--font-code);
+    font-size: 8.5px;
+    font-weight: 680;
+    letter-spacing: 0.04em;
+  }
+  .vf-badge.tl { top: 7px; left: 7px; }
+  .vf-badge.tr { top: 7px; right: 7px; }
+  .vf-badge.br { bottom: 7px; right: 7px; }
+  .vf-badge.bl { bottom: 7px; left: 7px; }
+  .vf-badge.accent-text { color: #ffe0cc; }
+  .theme-pro .vf-badge.accent-text { color: #8ce0fc; }
+  .theme-swiss .vf-badge.accent-text { color: #ff8e66; }
+
+  .telemetry-strip {
+    display: flex;
+    gap: 4px;
+    overflow-x: auto;
+    padding-bottom: 1px;
+    scrollbar-width: none;
+  }
+  .telemetry-strip::-webkit-scrollbar { display: none; }
+  .t-chip {
+    flex: none;
+    padding: 3px 7px;
+    border-radius: var(--r-ctrl);
+    background: var(--card);
+    border: 1px solid var(--border);
+    font-family: var(--font-code);
+    font-size: 9px;
+    font-weight: 600;
+    color: var(--fg);
+    white-space: nowrap;
+  }
+  .t-chip.accent { color: var(--accent); }
+  .theme-swiss .t-chip.accent { color: var(--tally); }
+  .t-chip.muted { color: var(--muted); }
+
+  .sec-row {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 6px;
+  }
+  .sec-label {
+    font-size: 9.5px;
+    font-weight: 680;
+    text-transform: var(--label-case);
+    letter-spacing: var(--label-track);
+    color: var(--muted);
+  }
+  .sec-val {
+    font-family: var(--font-code);
+    font-size: 9.5px;
+    font-weight: 650;
+    color: var(--accent);
+  }
+  .theme-swiss .sec-val { color: var(--tally); }
+
+  .looks-strip {
+    display: grid;
+    grid-template-columns: repeat(7, minmax(0, 1fr));
+    gap: 4px;
+  }
+  .look-btn {
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    gap: 2px;
+    padding: 2px 1px 3px;
+    border-radius: calc(var(--r-ctrl) + 1px);
+    border: 1px solid transparent;
+  }
+  .look-btn.active {
+    border-color: var(--accent);
+    background: var(--accent-soft);
+  }
+  .theme-swiss .look-btn.active {
+    border-color: var(--tally);
+    background: var(--tally-soft);
+  }
+  .look-swatch {
+    width: 100%;
+    height: 24px;
+    border-radius: var(--r-ctrl);
+    border: 1px solid var(--border);
+    overflow: hidden;
+  }
+  .look-swatch img {
+    width: 100%;
+    height: 100%;
+    object-fit: cover;
+    display: block;
+  }
+  .look-btn span {
+    font-size: 7.5px;
+    font-weight: 600;
+    color: var(--muted);
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    max-width: 100%;
+  }
+  .look-btn.active span { color: var(--fg); }
+
+  .inner-seg {
+    display: grid;
+    grid-template-columns: 1fr 1fr;
+    gap: 3px;
+    padding: 2px;
+    border-radius: var(--r-ctrl);
+    background: var(--card-2);
+    border: 1px solid var(--border);
+  }
+  .inner-seg.tri { grid-template-columns: 1fr 1fr 1fr; }
+  .inner-seg button {
+    height: 24px;
+    border-radius: calc(var(--r-ctrl) - 1px);
+    font-size: 10.5px;
+    font-weight: 620;
+    color: var(--muted);
+    transition: all .14s;
+  }
+  .inner-seg button.active {
+    background: var(--accent);
+    color: var(--accent-fg);
+  }
+  .theme-daylight .inner-seg button.active {
+    box-shadow: 0 1px 4px rgba(18,89,188,0.22);
+  }
+
+  .card {
+    background: var(--card);
+    border: 1px solid var(--border);
+    border-radius: var(--r-card);
+    box-shadow: var(--shadow);
+    padding: 9px 10px;
+    display: flex;
+    flex-direction: column;
+    gap: 7px;
+  }
+  .chip-row {
+    display: flex;
+    gap: 4px;
+    flex-wrap: wrap;
+    align-items: center;
+  }
+  .chip {
+    flex: 1;
+    min-width: 0;
+    height: 25px;
+    padding: 0 6px;
+    border-radius: var(--r-ctrl);
+    background: var(--card-2);
+    border: 1px solid var(--border);
+    color: var(--fg);
+    font-size: 9.5px;
+    font-weight: 620;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    white-space: nowrap;
+  }
+  .chip.on {
+    background: var(--toggle-on-bg);
+    color: var(--toggle-on-fg);
+    border-color: var(--accent-border);
+  }
+  .theme-swiss .chip.on { border-color: var(--tally); }
+  .chip.auto { flex: none; padding: 0 8px; }
+  .chip.disabled { opacity: 0.45; cursor: default; }
+
+  .slider-row {
+    display: grid;
+    grid-template-columns: 54px 1fr 34px;
+    align-items: center;
+    gap: 6px;
+  }
+  .slider-row label {
+    font-size: 9.5px;
+    font-weight: 600;
+    color: var(--muted);
+  }
+  .slider-row .val {
+    font-family: var(--font-code);
+    font-size: 9.5px;
+    font-weight: 650;
+    text-align: right;
+    color: var(--accent);
+  }
+  .theme-swiss .slider-row .val { color: var(--tally); }
+  input[type="range"].pc-range {
+    -webkit-appearance: none;
+    appearance: none;
+    width: 100%;
+    height: 4px;
+    border-radius: 99px;
+    background: var(--card-2);
+    outline: none;
+    margin: 0;
+    border: 1px solid var(--border);
+  }
+  input[type="range"].pc-range::-webkit-slider-thumb {
+    -webkit-appearance: none;
+    appearance: none;
+    width: 12px;
+    height: 12px;
+    border-radius: 50%;
+    background: var(--accent);
+    border: 2px solid var(--bg);
+    cursor: pointer;
+    box-shadow: 0 1px 3px rgba(0,0,0,0.35);
+  }
+  .theme-pro input[type="range"].pc-range::-webkit-slider-thumb {
+    border-radius: 2px;
+  }
+  .theme-swiss input[type="range"].pc-range,
+  .theme-swiss input[type="range"].pc-range::-webkit-slider-thumb {
+    border-radius: 0;
+  }
+  .theme-swiss input[type="range"].pc-range::-webkit-slider-thumb {
+    background: var(--tally);
+  }
+  .theme-swiss .status-dot,
+  .theme-swiss .switch-ui,
+  .theme-swiss .switch-ui::after,
+  .theme-swiss .lap-keys b,
+  .theme-swiss .laptop-shell,
+  .theme-swiss .ov-laptop,
+  .theme-swiss .modal-panel,
+  .theme-swiss .ov-mini-meter span {
+    border-radius: 0;
+  }
+
+  .phone-hr {
+    height: 1px;
+    background: var(--border);
+    width: 100%;
+  }
+  .phone-nav {
+    height: 48px;
+    background: var(--bg-chrome);
+    border-top: 1px solid var(--border);
+    display: grid;
+    grid-template-columns: 1fr 1fr;
+    padding: 4px 18px 6px;
+    flex: none;
+  }
+  .phone-nav button {
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    justify-content: center;
+    gap: 2px;
+    font-size: 9.5px;
+    font-weight: 650;
+    color: var(--muted);
+  }
+  .phone-nav button .nav-pill {
+    width: 44px;
+    height: 22px;
+    border-radius: var(--r-pill);
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    position: relative;
+  }
+  .phone-nav button.active { color: var(--fg); }
+  .phone-nav button.active .nav-pill {
+    background: var(--accent-soft);
+    color: var(--accent);
+  }
+  .theme-swiss .phone-nav button.active .nav-pill {
+    background: var(--tally-soft);
+    color: var(--tally);
+  }
+
+  .pin-box {
+    background: var(--card-2);
+    border: 1px solid var(--border);
+    border-radius: var(--r-card);
+    padding: 10px;
+    text-align: center;
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    gap: 4px;
+  }
+  .pin-digits {
+    font-family: var(--font-code);
+    font-size: 26px;
+    font-weight: 700;
+    letter-spacing: 0.16em;
+    color: var(--accent);
+    line-height: 1.1;
+  }
+  .theme-swiss .pin-digits { color: var(--tally); }
+  .addr-item {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    padding: 6px 8px;
+    border-radius: var(--r-ctrl);
+    background: var(--card-2);
+    border: 1px solid var(--border);
+    font-family: var(--font-code);
+    font-size: 10px;
+  }
+  .switch-ui {
+    width: 32px;
+    height: 18px;
+    border-radius: 99px;
+    background: var(--accent);
+    position: relative;
+    flex: none;
+  }
+  .switch-ui::after {
+    content: "";
+    position: absolute;
+    right: 2px; top: 2px;
+    width: 14px; height: 14px;
+    border-radius: 50%;
+    background: var(--accent-fg);
+  }
+  .oled-screen {
+    background: #000000;
+    color: rgba(242,238,234,0.42);
+    height: 530px;
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    justify-content: center;
+    gap: 12px;
+    padding: 24px;
+    text-align: center;
+    font-family: var(--font-code);
+  }
+
+  /* ---- Full Laptop App Frame (fits crisp inside 728px!) ---- */
+  .laptop-shell {
+    width: 100%;
+    max-width: 700px;
+    background: var(--bg);
+    color: var(--fg);
+    border-radius: calc(var(--r-card) + 4px);
+    border: 1px solid var(--border-strong);
+    box-shadow: 0 20px 46px rgba(0,0,0,0.22);
+    overflow: hidden;
+    position: relative;
+  }
+  .win-bar {
+    height: 24px;
+    background: var(--bg-chrome);
+    border-bottom: 1px solid var(--border);
+    display: flex;
+    align-items: center;
+    padding: 0 10px;
+    gap: 6px;
+    font-size: 10px;
+    color: var(--muted);
+  }
+  .win-dots { display: flex; gap: 5px; }
+  .win-dots i { width: 8px; height: 8px; border-radius: 50%; background: var(--border-strong); display: block; }
+  .win-title { margin-left: auto; margin-right: auto; font-weight: 560; }
+
+  .lap-header {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    padding: 10px 14px 8px;
+    border-bottom: 1px solid var(--border);
+    background: var(--bg-chrome);
+  }
+  .lap-brand {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    font-family: var(--brand-font);
+    font-style: var(--brand-style);
+    font-weight: var(--brand-weight);
+    letter-spacing: var(--brand-track);
+    font-size: 17px;
+  }
+  .theme-daylight .lap-brand { font-size: 20px; }
+  .lap-format {
+    font-family: var(--font-code);
+    font-size: 10px;
+    color: var(--muted);
+  }
+  .conn-chip {
+    margin-left: auto;
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    height: 26px;
+    padding: 0 10px;
+    border-radius: var(--r-pill);
+    background: var(--card);
+    border: 1px solid var(--border);
+    font-size: 10.5px;
+    font-weight: 600;
+    color: var(--fg);
+  }
+  .conn-chip:hover { border-color: var(--border-strong); }
+
+  .lap-body {
+    display: grid;
+    grid-template-columns: 1.5fr 1fr;
+    gap: 12px;
+    padding: 12px 14px 10px;
+    align-items: start;
+  }
+  @media (max-width: 600px) {
+    .lap-body { grid-template-columns: 1fr; }
+  }
+  .lap-stage-col {
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+  }
+  .lap-stage {
+    position: relative;
+    aspect-ratio: 16 / 9;
+    border-radius: var(--r-card);
+    background: var(--stage);
+    border: 1px solid var(--border);
+    overflow: hidden;
+    cursor: crosshair;
+  }
+  .lap-stage img {
+    width: 100%;
+    height: 100%;
+    object-fit: cover;
+    display: block;
+    transition: filter .18s, transform .2s;
+  }
+  .lap-meta-bar {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    font-size: 10px;
+    color: var(--muted);
+    font-family: var(--font-code);
+  }
+  .lap-transport {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+  }
+  .lap-btn-sec {
+    height: 34px;
+    padding: 0 14px;
+    border-radius: var(--r-ctrl);
+    background: var(--card);
+    border: 1px solid var(--border);
+    font-size: 11.5px;
+    font-weight: 620;
+    color: var(--fg);
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    gap: 6px;
+  }
+  .lap-btn-sec:hover { border-color: var(--border-strong); }
+  .lap-btn-rec {
+    flex: 1;
+    height: 34px;
+    padding: 0 14px;
+    border-radius: var(--r-ctrl);
+    background: var(--accent);
+    color: var(--accent-fg);
+    font-size: 12px;
+    font-weight: 680;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    gap: 7px;
+  }
+  .lap-btn-rec.recording {
+    background: var(--tally);
+    color: var(--tally-fg);
+  }
+  .lap-files {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    font-size: 10px;
+    color: var(--muted);
+    padding-top: 2px;
+  }
+  .lap-inspector {
+    background: var(--card);
+    border: 1px solid var(--border);
+    border-radius: var(--r-card);
+    box-shadow: var(--shadow);
+    padding: 10px;
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+  }
+  .kv-row {
+    display: grid;
+    grid-template-columns: 64px 1fr;
+    align-items: center;
+    gap: 6px;
+  }
+  .kv-label {
+    font-size: 10px;
+    font-weight: 600;
+    color: var(--muted);
+  }
+  .meter-row {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+  }
+  .meter-bars {
+    flex: 1;
+    display: flex;
+    gap: 2px;
+    height: 11px;
+  }
+  .meter-bars i {
+    flex: 1;
+    border-radius: 1.5px;
+    background: var(--card-2);
+    border: 1px solid var(--border);
+    display: block;
+  }
+  .theme-swiss .meter-bars i { border-radius: 0; }
+  .meter-bars.compact { height: 8px; gap: 1.5px; }
+  .meter-lbl {
+    font-size: 8.5px;
+    font-weight: 680;
+    text-transform: uppercase;
+    letter-spacing: 0.05em;
+    color: var(--muted);
+    width: 38px;
+    flex: none;
+  }
+  .meter-lbl.on { color: var(--fg); }
+  .meter-row.dim { opacity: 0.55; }
+  .meter-bars i.g { background: var(--ok); border-color: var(--ok); }
+  .meter-bars i.w { background: var(--warn); border-color: var(--warn); }
+  .meter-bars i.r { background: var(--tally); border-color: var(--tally); }
+  .meter-db {
+    font-family: var(--font-code);
+    font-size: 9px;
+    color: var(--muted);
+    min-width: 46px;
+    text-align: right;
+    white-space: nowrap;
+    flex: none;
+  }
+  .lap-keys {
+    padding: 7px 14px;
+    border-top: 1px solid var(--border);
+    background: var(--bg-chrome);
+    display: flex;
+    flex-wrap: wrap;
+    gap: 12px;
+    font-size: 9.5px;
+    color: var(--muted);
+  }
+  .lap-keys b {
+    font-family: var(--font-code);
+    font-size: 9px;
+    padding: 1px 4px;
+    border-radius: 3px;
+    border: 1px solid var(--border);
+    background: var(--card);
+    color: var(--fg);
+    margin-right: 3px;
+  }
+
+  /* Connection modal inside laptop frame */
+  .modal-overlay {
+    position: absolute;
+    inset: 24px 0 0 0;
+    background: rgba(5, 8, 14, 0.56);
+    backdrop-filter: blur(4px);
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    padding: 14px;
+    z-index: 5;
+  }
+  .modal-panel {
+    width: 100%;
+    max-width: 420px;
+    background: var(--bg);
+    color: var(--fg);
+    border-radius: calc(var(--r-card) + 2px);
+    border: 1px solid var(--border-strong);
+    box-shadow: 0 22px 48px rgba(0,0,0,0.4);
+    padding: 12px 14px;
+    display: flex;
+    flex-direction: column;
+    gap: 9px;
+  }
+  .modal-field {
+    width: 100%;
+    height: 28px;
+    border-radius: var(--r-ctrl);
+    background: var(--card);
+    border: 1px solid var(--border);
+    padding: 0 8px;
+    color: var(--fg);
+    font-family: var(--font-code);
+    font-size: 10.5px;
+    display: flex;
+    align-items: center;
+  }
+
+  /* Side-by-side layout */
+  .sbs-grid {
+    display: grid;
+    grid-template-columns: 1fr;
+    gap: 12px;
+    width: 100%;
+    justify-items: center;
+  }
+  .device-caption {
+    font-size: 10px;
+    font-weight: 650;
+    text-transform: uppercase;
+    letter-spacing: 0.06em;
+    color: var(--ui-muted);
+    margin-bottom: 5px;
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    width: 100%;
+  }
+
+  /* Rationale strip */
+  .spec-strip {
+    display: grid;
+    grid-template-columns: repeat(3, minmax(0, 1fr));
+    gap: 8px;
+  }
+  @media (max-width: 560px) {
+    .spec-strip { grid-template-columns: 1fr; }
+  }
+  .spec-box {
+    border: 1px solid var(--ui-border);
+    border-radius: 10px;
+    background: var(--ui-surface);
+    padding: 8px 10px;
+    display: flex;
+    flex-direction: column;
+    gap: 2px;
+  }
+  .spec-box b {
+    font-size: 10px;
+    text-transform: uppercase;
+    letter-spacing: 0.05em;
+    color: var(--ui-muted);
+  }
+  .spec-box span {
+    font-size: 11.5px;
+    line-height: 1.35;
+  }
+</style>
+</head>
+<body>
+<div class="root" id="app"></div>
+
+<script>
+(() => {
+  const PHOTO = "../../site/assets/phone.webp";
+
+  const VARIANTS = {
+    pro: {
+      id: "pro",
+      letter: "A",
+      name: "Broadcast Pro",
+      cls: "theme-pro",
+      tagline: "Matte obsidian field monitor · hardware precision",
+      desc: "Inspired by Blackmagic & FX3 monitors. Hairline borders, corner crop brackets, electric cyan active optics, and a dedicated coral tally for live recording.",
+      swatches: ["#0b0c0e", "#16191f", "#56ccf2", "#ff4f3a"],
+      tags: ["Dark matte", "Hardware grid", "Tally-first"],
+      bestFor: "Creators who want a focused, pro camera-monitor feel on dim desks.",
+      typeNote: "Tight grotesk + tabular monospace readouts + uppercase micro labels.",
+      geometry: "Razor 4–6px instrument radii, 1px hairlines, zero drop shadows."
+    },
+    daylight: {
+      id: "daylight",
+      letter: "B",
+      name: "Daylight Studio",
+      cls: "theme-daylight",
+      tagline: "Crisp sky paper · cobalt + Instrument Serif",
+      desc: "Directly extends PhoneCam's landing page brand! Airy light surfaces, deep navy ink, cobalt controls, and italic serif accents built for bright rooms & everyday calls.",
+      swatches: ["#f3f7fc", "#ffffff", "#1259bc", "#ff5b32"],
+      tags: ["Matches site/", "Daylight light", "Editorial"],
+      bestFor: "Unified brand across website, phone, and laptop in well-lit rooms.",
+      typeNote: "Clean sans UI + Instrument Serif italic brand mark + rounded pills.",
+      geometry: "Soft 14px cards, pill buttons, subtle layered navy elevation."
+    },
+    warm: {
+      id: "warm",
+      letter: "C",
+      name: "Warm Cinema",
+      cls: "theme-warm",
+      tagline: "Espresso-dark studio · champagne peach",
+      desc: "A ground-up luxury evolution of PhoneCam's current palette. Deeper surfaces, frosted glass viewfinder badges, tactile sliders, and softer visual hierarchy.",
+      swatches: ["#0f0e10", "#1c1a1e", "#f0cfc1", "#84d6a8"],
+      tags: ["Evolved current", "Warm dark", "Frosted HUD"],
+      bestFor: "Keeping PhoneCam's cozy studio identity while leveling up every pixel.",
+      typeNote: "Calm balanced sans, minimal uppercase noise, warm numeric accents.",
+      geometry: "Plush 16px rounded cards, subtle top inner highlights, translucent pills."
+    },
+    swiss: {
+      id: "swiss",
+      letter: "D",
+      name: "Swiss Utility",
+      cls: "theme-swiss",
+      tagline: "Dual-tone stone + obsidian · safety orange",
+      desc: "Braun & Teenage Engineering inspired. Warm architectural stone controls framing a pitch-black camera stage, sharp 0px-radius boxes & bar meters, and safety orange.",
+      swatches: ["#ecebe6", "#111111", "#ff551a", "#1b6e42"],
+      tags: ["Dual-tone", "0px sharp", "Iconic"],
+      bestFor: "Standing out unmistakably with crisp, zero-clutter instrument design.",
+      typeNote: "Bold tight grotesk headings, stark monospace specs, strong ink rules.",
+      geometry: "0px sharp boxes, square indicators, sharp rectangular mic/frequency bars."
+    }
+  };
+
+  const LOOKS = [
+    { id: "natural",   label: "Natural",   filter: "none" },
+    { id: "clean",     label: "Clean",     filter: "contrast(1.06) brightness(1.04) saturate(1.08)" },
+    { id: "soft_skin", label: "Soft Skin", filter: "brightness(1.05) contrast(0.95) saturate(0.94) sepia(0.06)" },
+    { id: "warm",      label: "Warm",      filter: "sepia(0.22) saturate(1.16) brightness(1.02)" },
+    { id: "cinema",    label: "Cinema",    filter: "contrast(1.18) saturate(0.86) brightness(0.94) hue-rotate(-6deg)" },
+    { id: "bw",        label: "B&W",       filter: "grayscale(1) contrast(1.14)" },
+    { id: "balanced",  label: "Balanced",  filter: "contrast(1.04) saturate(1.03) brightness(1.02)" },
+  ];
+
+  const state = {
+    view: "side",           // overview | side | phone | laptop
+    variant: "swiss",       // pro | daylight | warm | swiss
+    swissDark: false,
+    phonePage: "live",      // live | adjust | idle | connect | dim
+    laptopPage: "setup",    // setup | camera | looks | connect | idle
+    connTab: "companion",   // companion | usb | wifi
+    look: "natural",
+    intensity: 75,
+    warmth: 0,
+    brightness: 0,
+    vignette: 0,
+    zoom: 1.0,
+    ev: 0,
+    torch: false,
+    aeLock: false,
+    grid: true,
+    mirror: false,
+    autoRotate: false,
+    recording: true,
+    vcam: true,
+    phoneMic: true,
+    quality: 1080,
+    bitrate: 8,
+    focusX: 52,
+    focusY: 42,
+    copiedIp: ""
+  };
+
+  const ICONS = {
+    cam: `<svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M14.5 4h-5L7 7H4a2 2 0 0 0-2 2v9a2 2 0 0 0 2 2h16a2 2 0 0 0 2-2V9a2 2 0 0 0-2-2h-3l-2.5-3z"/><circle cx="12" cy="13" r="3"/></svg>`,
+    link: `<svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M10 13a5 5 0 0 0 7.54.54l3-3a5 5 0 0 0-7.07-7.07l-1.72 1.71"/><path d="M14 11a5 5 0 0 0-7.54-.54l-3 3a5 5 0 0 0 7.07 7.07l1.71-1.71"/></svg>`,
+    moon: `<svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 3a6 6 0 0 0 9 9 9 9 0 1 1-9-9Z"/></svg>`,
+    copy: `<svg width="11" height="11" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect width="14" height="14" x="8" y="8" rx="2"/><path d="M4 16c-1.1 0-2-.9-2-2V4c0-1.1.9-2 2-2h10c1.1 0 2 .9 2 2"/></svg>`,
+    folder: `<svg width="11" height="11" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M20 20a2 2 0 0 0 2-2V8a2 2 0 0 0-2-2h-7.9a2 2 0 0 1-1.69-.9L9.6 3.9A2 2 0 0 0 7.93 3H4a2 2 0 0 0-2 2v13a2 2 0 0 0 2 2Z"/></svg>`,
+    logo: `<svg width="16" height="16" viewBox="0 0 40 40" fill="currentColor"><path d="M3 13a6 6 0 0 1 6-6h3l1.7-2.2A4 4 0 0 1 17 3h6a4 4 0 0 1 3.3 1.8L28 7h3a6 6 0 0 1 6 6v16a6 6 0 0 1-6 6H9a6 6 0 0 1-6-6z"/><circle cx="20" cy="21" r="9" fill="var(--bg)"/><circle cx="20" cy="21" r="5.5"/><circle cx="30.5" cy="13.2" r="2.2" fill="var(--tally)"/></svg>`
+  };
+
+  function currentFilter() {
+    const lk = LOOKS.find(l => l.id === state.look) || LOOKS[0];
+    const parts = [];
+    if (lk.filter !== "none") parts.push(lk.filter);
+    const bright = 1 + (state.brightness / 100) * 0.7;
+    if (Math.abs(bright - 1) > 0.01) parts.push(`brightness(${bright.toFixed(2)})`);
+    if (state.warmth > 0) parts.push(`sepia(${(state.warmth / 100 * 0.85).toFixed(2)})`);
+    if (state.warmth < 0) parts.push(`hue-rotate(${(state.warmth * 0.55).toFixed(0)}deg)`);
+    return parts.join(" ") || "none";
+  }
+
+  function meterHTML(lit = 13) {
+    let out = "";
+    for (let i = 0; i < 20; i++) {
+      let cls = "";
+      if (i < lit) cls = i >= 18 ? "r" : i >= 15 ? "w" : "g";
+      out += `<i class="${cls}"></i>`;
+    }
+    return out;
+  }
+
+  function renderOverview() {
+    return `
+      <div class="overview-grid">
+        ${Object.values(VARIANTS).map(v => `
+          <button class="ov-card ${v.cls}" data-pick-variant="${v.id}" aria-label="Inspect ${v.name}">
+            <div class="ov-stage">
+              <div class="ov-laptop">
+                <div class="ov-lap-top">
+                  <span class="ov-lap-brand">${v.id === "daylight" ? "PhoneCam" : "PHONECAM"}</span>
+                  <span class="status-pill live" style="font-size:6.5px;padding:1px 5px;"><span class="status-dot ok" style="width:4px;height:4px;"></span>4ms</span>
+                </div>
+                <div class="ov-lap-body">
+                  <div class="ov-cam">
+                    <img src="${PHOTO}" alt="Live camera preview" style="filter:${v.id === "pro" ? "contrast(1.08) saturate(0.95)" : v.id === "warm" ? "sepia(0.14) saturate(1.08)" : "none"}" />
+                    ${v.id === "pro" ? `<div class="vf-brackets" style="inset:4px;"></div>` : ""}
+                    <span class="vf-badge tl" style="top:4px;left:4px;padding:1.5px 4px;font-size:5.5px;"><span class="status-dot rec" style="width:4px;height:4px;"></span>02:14</span>
+                  </div>
+                  <div class="ov-ctrl">
+                    <div class="ov-mini-row"><span>Cam</span><div class="ov-mini-chips"><span class="ov-mini-chip on">Rear</span><span class="ov-mini-chip">Front</span></div></div>
+                    <div class="ov-mini-row"><span>Res</span><div class="ov-mini-chips"><span class="ov-mini-chip">720</span><span class="ov-mini-chip on">1080</span></div></div>
+                    <div class="ov-mini-row"><span>Mic</span><div class="ov-mini-chips"><span class="ov-mini-chip on">Phone</span></div></div>
+                    <div class="ov-mini-meter">${Array.from({length:12},(_,i)=>`<span class="${i<8?'g':i<9?'w':''}"></span>`).join("")}</div>
+                    <div class="ov-mini-btn">● Stop &amp; save</div>
+                  </div>
+                </div>
+              </div>
+              <div class="ov-phone">
+                <div class="ov-phone-notch"></div>
+                <div class="ov-phone-vf">
+                  <img src="${PHOTO}" alt="Phone viewfinder" />
+                  <span class="vf-badge tl" style="top:3px;left:3px;padding:1px 3.5px;font-size:5px;"><span class="status-dot rec" style="width:3.5px;height:3.5px;"></span>LIVE</span>
+                </div>
+                <div class="ov-phone-looks">
+                  <div class="ov-phone-look sel" style="background:linear-gradient(135deg,#e2b37c,#5a7899)"></div>
+                  <div class="ov-phone-look" style="background:linear-gradient(135deg,#f1c8a8,#a2b8c9)"></div>
+                  <div class="ov-phone-look" style="background:linear-gradient(135deg,#777,#222)"></div>
+                  <div class="ov-phone-look" style="background:linear-gradient(135deg,#b47e52,#243447)"></div>
+                </div>
+                <div class="ov-phone-tray">
+                  <div style="display:flex;justify-content:space-between;font-size:5.5px;color:var(--muted);"><span>ZOOM</span><b style="color:var(--fg);">1.0×</b></div>
+                  <div class="ov-bar-track"><i style="width:42%;"></i></div>
+                  <div style="display:flex;justify-content:space-between;font-size:5.5px;color:var(--muted);"><span>EV</span><b style="color:var(--fg);">+0.0</b></div>
+                  <div class="ov-bar-track"><i style="width:50%;"></i></div>
+                  <div class="ov-mini-chips" style="margin-top:auto;justify-content:space-between;">
+                    <span class="ov-mini-chip on">Grid</span>
+                    <span class="ov-mini-chip">Torch</span>
+                  </div>
+                </div>
+                <div class="ov-phone-nav"><span class="on">Studio</span><span>Connect</span></div>
+              </div>
+            </div>
+            <div class="ov-meta">
+              <div class="ov-meta-head">
+                <span class="ov-letter">${v.letter}</span>
+                <span class="ov-title">${v.name}</span>
+                <span class="ov-swatches">${v.swatches.map(c => `<i style="background:${c}"></i>`).join("")}</span>
+              </div>
+              <div class="ov-desc">${v.desc}</div>
+              <div class="ov-tags">
+                ${v.tags.map(t => `<span class="ov-tag">${t}</span>`).join("")}
+                <span class="ov-open">Inspect pages →</span>
+              </div>
+            </div>
+          </button>
+        `).join("")}
+      </div>
+    `;
+  }
+
+  function renderPhone(v) {
+    const p = state.phonePage;
+    const flt = currentFilter();
+    const vignetteOverlay = state.vignette > 0
+      ? `<div style="position:absolute;inset:0;pointer-events:none;background:radial-gradient(circle,transparent 48%, rgba(0,0,0,${(state.vignette / 100 * 0.9).toFixed(2)}) 100%);"></div>`
+      : "";
+    const lookObj = LOOKS.find(l => l.id === state.look) || LOOKS[0];
+    const transform = `scale(${state.zoom.toFixed(2)}) ${state.mirror ? "scaleX(-1)" : ""}`;
+
+    const cls = `${v.cls}${v.id === "swiss" && state.swissDark ? " swiss-dark" : ""}`;
+    if (p === "dim") {
+      return `
+        <div class="phone-shell ${cls}">
+          <div class="oled-screen">
+            <div style="width:8px;height:8px;border-radius:50%;background:#ff4f3a;opacity:0.75;"></div>
+            <div style="font-size:12px;letter-spacing:0.06em;color:rgba(242,238,234,0.55);">REC 02:14 · ${state.quality}p30 · ${state.bitrate} Mbps · ${lookObj.label}</div>
+            <div style="font-size:9.5px;color:rgba(242,238,234,0.28);margin-top:8px;">Tap anywhere or press Back to wake</div>
+            <button class="pill-btn" data-phone-page="live" style="margin-top:16px;border-color:rgba(255,255,255,0.18);color:rgba(255,255,255,0.55);">Wake preview</button>
+          </div>
+        </div>
+      `;
+    }
+
+    const isLive = p === "live" || p === "adjust";
+    const statusPill = p === "connect"
+      ? `<span class="status-pill live"><span class="status-dot ok"></span>Listening</span>`
+      : p === "idle"
+        ? `<span class="status-pill"><span class="status-dot"></span>Off</span>`
+        : "";
+
+    let bodyHTML = "";
+    if (p === "connect") {
+      bodyHTML = `
+        <div class="card">
+          <div class="sec-row">
+            <span class="sec-label">Server &amp; Auto-Connect</span>
+            <span class="status-pill live"><span class="status-dot ok"></span>:42100</span>
+          </div>
+          <div style="font-size:12px;font-weight:650;">Listening on port 42100</div>
+          <div style="font-size:9.5px;color:var(--muted);line-height:1.35;">mTLS encrypted over Mobile Hotspot or Wi-Fi. USB debugging not needed.</div>
+          <button class="top-cta stop" style="width:100%;height:32px;margin-top:2px;">Stop listening</button>
+          <div class="phone-hr"></div>
+          <div class="sec-row">
+            <div>
+              <div style="font-size:10.5px;font-weight:620;">Auto-listen on app open</div>
+              <div style="font-size:9px;color:var(--muted);">Ready immediately when launched</div>
+            </div>
+            <div class="switch-ui"></div>
+          </div>
+        </div>
+
+        <div class="card">
+          <div class="sec-row">
+            <span class="sec-label">Local addresses</span>
+            <span style="font-size:9px;color:var(--dim);">${state.copiedIp ? `Copied!` : `Tap to copy`}</span>
+          </div>
+          <button class="addr-item" data-copy="192.168.43.1:42100"><span>192.168.43.1:42100 <span style="color:var(--dim);font-family:var(--font-ui);">Hotspot</span></span>${ICONS.copy}</button>
+          <button class="addr-item" data-copy="192.168.1.18:42100"><span>192.168.1.18:42100 <span style="color:var(--dim);font-family:var(--font-ui);">Wi-Fi</span></span>${ICONS.copy}</button>
+          <div style="font-family:var(--font-code);font-size:8.5px;color:var(--dim);">Phone ID · ECDSA P-256 · 9F:4A:2C:71</div>
+        </div>
+
+        <div class="card">
+          <span class="sec-label">Pair new laptop</span>
+          <div class="pin-box">
+            <div class="pin-digits">482 917</div>
+            <div style="font-size:9px;color:var(--muted);">Enter this code on your laptop · 47s left</div>
+            <button class="chip auto" style="margin-top:3px;height:22px;font-size:9px;">Cancel pairing</button>
+          </div>
+        </div>
+
+        <div class="card">
+          <div class="sec-row">
+            <span class="sec-label">Paired laptops</span>
+            <span class="t-chip" style="padding:1px 6px;font-size:8.5px;">1</span>
+          </div>
+          <div class="sec-row">
+            <div>
+              <div style="font-size:10.5px;font-weight:620;">thinkpad-x1-carbon</div>
+              <div style="font-size:8.5px;color:var(--muted);">Last seen 2 min ago · pinned cert</div>
+            </div>
+            <button class="chip auto" style="height:23px;">Unpair</button>
+          </div>
+        </div>
+      `;
+    } else {
+      bodyHTML = `
+        ${p === "idle" ? `
+          <button class="nudge-banner" data-phone-page="connect">
+            <span>Pair your laptop once to go wireless</span>
+            <span>→</span>
+          </button>
+        ` : ""}
+        <div class="viewfinder" id="phoneVf">
+          ${isLive ? `
+            <img src="${PHOTO}" alt="Live camera viewfinder" style="filter:${flt};transform:${transform};" />
+            ${vignetteOverlay}
+            ${state.grid ? `<div class="vf-grid"></div>` : ""}
+            ${v.id === "pro" ? `<div class="vf-brackets"></div>` : ""}
+            <div class="vf-reticle" style="left:${state.focusX}%;top:${state.focusY}%;"></div>
+            <span class="vf-badge tl"><span class="status-dot rec"></span>LIVE · ${state.quality}p</span>
+            <span class="vf-badge tr accent-text">${lookObj.label} · ${state.intensity}%</span>
+            <span class="vf-badge br">Hold: Original</span>
+          ` : `
+            <div class="vf-idle">
+              ${ICONS.cam}
+              <div style="font-size:11px;font-weight:580;">Ready to stream to your laptop</div>
+              <button class="top-cta" data-phone-page="live" style="margin-top:2px;">Start listening</button>
+            </div>
+          `}
+        </div>
+
+        ${isLive ? `
+          <div class="telemetry-strip">
+            <span class="t-chip">${state.quality}p · 30 fps</span>
+            <span class="t-chip">${state.bitrate} Mbps</span>
+            <span class="t-chip muted">0 drop</span>
+            <span class="t-chip">84%</span>
+            <span class="t-chip">34°C</span>
+            <span class="t-chip accent">02:14</span>
+            <span class="t-chip muted">RTT 4ms</span>
+          </div>
+        ` : ""}
+
+        <div class="sec-row">
+          <span class="sec-label">Studio Looks</span>
+          <span class="sec-val">${lookObj.label} · ${state.intensity}%</span>
+        </div>
+        <div class="looks-strip">
+          ${LOOKS.map(l => `
+            <button class="look-btn ${state.look === l.id ? "active" : ""}" data-look="${l.id}">
+              <div class="look-swatch"><img src="${PHOTO}" alt="${l.label}" style="filter:${l.filter};" /></div>
+              <span>${l.id === "soft_skin" ? "Soft" : l.id === "balanced" ? "Balance" : l.label}</span>
+            </button>
+          `).join("")}
+        </div>
+
+        <div class="inner-seg">
+          <button class="${p !== "adjust" ? "active" : ""}" data-phone-page="${p === "idle" ? "idle" : "live"}">Camera</button>
+          <button class="${p === "adjust" ? "active" : ""}" data-phone-page="adjust">Adjust</button>
+        </div>
+
+        <div class="card">
+          ${p === "adjust" ? `
+            <div class="sec-row">
+              <span style="font-size:11px;font-weight:660;">${lookObj.label} look</span>
+              <button class="chip auto" style="height:21px;font-size:9px;" data-reset-look="1">Reset</button>
+            </div>
+            <div class="slider-row">
+              <label>Intensity</label>
+              <input class="pc-range" type="range" min="0" max="100" value="${state.intensity}" data-bind="intensity" />
+              <span class="val">${state.intensity}%</span>
+            </div>
+            <div class="slider-row">
+              <label>Warmth</label>
+              <input class="pc-range" type="range" min="-30" max="30" value="${state.warmth}" data-bind="warmth" />
+              <span class="val">${state.warmth > 0 ? "+" : ""}${state.warmth}</span>
+            </div>
+            <div class="slider-row">
+              <label>Bright</label>
+              <input class="pc-range" type="range" min="-25" max="25" value="${state.brightness}" data-bind="brightness" />
+              <span class="val">${state.brightness > 0 ? "+" : ""}${state.brightness}</span>
+            </div>
+            <div class="slider-row">
+              <label>Vignette</label>
+              <input class="pc-range" type="range" min="0" max="60" value="${state.vignette}" data-bind="vignette" />
+              <span class="val">${state.vignette}%</span>
+            </div>
+            <div style="font-size:8.5px;color:var(--dim);">Live GPU grade with minimal battery impact.</div>
+          ` : `
+            <div class="sec-row">
+              <span class="sec-label">Camera controls</span>
+            </div>
+            <div class="chip-row">
+              <span style="font-size:9.5px;font-weight:620;width:30px;">Zoom</span>
+              ${[0.5, 1, 2].map(z => `<button class="chip ${Math.abs(state.zoom - z) < 0.08 ? "on" : ""} ${!isLive ? "disabled" : ""}" data-zoom="${z}">${z}×</button>`).join("")}
+              <span class="sec-val" style="min-width:34px;text-align:right;">${state.zoom.toFixed(1)}×</span>
+            </div>
+            <div class="slider-row" style="grid-template-columns:1fr;">
+              <input class="pc-range" type="range" min="0.5" max="3" step="0.1" value="${state.zoom}" data-bind="zoom" ${!isLive ? "disabled" : ""} />
+            </div>
+            <div class="sec-row" style="margin-top:2px;">
+              <span style="font-size:9.5px;font-weight:620;">EV</span>
+              <span class="sec-val" style="min-width:34px;text-align:right;">${state.ev > 0 ? "+" : ""}${state.ev} EV</span>
+            </div>
+            <div class="slider-row" style="grid-template-columns:1fr;">
+              <input class="pc-range" type="range" min="-4" max="4" step="1" value="${state.ev}" data-bind="ev" ${!isLive ? "disabled" : ""} />
+            </div>
+            <div class="phone-hr"></div>
+            <div class="chip-row">
+              <button class="chip ${state.torch ? "on" : ""}" data-toggle="torch">Torch</button>
+              <button class="chip ${state.aeLock ? "on" : ""}" data-toggle="aeLock">AE/AF</button>
+              <button class="chip ${state.grid ? "on" : ""}" data-toggle="grid">Grid</button>
+              <button class="chip ${state.mirror ? "on" : ""}" data-toggle="mirror">Mirror</button>
+            </div>
+            ${isLive ? `
+              <div class="meter-row" style="margin-top:1px;">
+                <span class="meter-lbl on" style="width:24px;">Mic</span>
+                <div class="meter-bars compact">${meterHTML(14)}</div>
+                <span class="meter-db" style="min-width:46px;">-16 dBFS</span>
+              </div>
+            ` : ""}
+          `}
+        </div>
+      `;
+    }
+
+    return `
+      <div class="phone-shell ${v.cls}${v.id === "swiss" && state.swissDark ? " swiss-dark" : ""}">
+        <div class="phone-statusbar">
+          <span>14:42</span>
+          <div class="phone-cam-hole"></div>
+          <span>5G · 84%</span>
+        </div>
+        <div class="phone-topbar">
+          <span class="phone-brand">PhoneCam</span>
+          ${statusPill}
+          <div style="flex:1;"></div>
+          <button class="icon-btn" title="OLED Dim" data-phone-page="dim">${ICONS.moon}</button>
+          <button class="top-cta ${isLive ? "stop" : ""}" data-phone-page="${isLive ? "idle" : "live"}">${isLive ? "Stop" : "Start"}</button>
+        </div>
+        <div class="phone-body">${bodyHTML}</div>
+        <div class="phone-nav">
+          <button class="${p !== "connect" ? "active" : ""}" data-phone-page="live">
+            <span class="nav-pill">${ICONS.cam}</span>
+            <span>Studio</span>
+          </button>
+          <button class="${p === "connect" ? "active" : ""}" data-phone-page="connect">
+            <span class="nav-pill">${ICONS.link}</span>
+            <span>Connect</span>
+          </button>
+        </div>
+      </div>
+    `;
+  }
+
+  function renderLaptop(v) {
+    const p = state.laptopPage;
+    const flt = currentFilter();
+    const lookObj = LOOKS.find(l => l.id === state.look) || LOOKS[0];
+    const isIdle = p === "idle";
+    const tab = p === "camera" ? "camera" : p === "looks" ? "looks" : "setup";
+    const vignetteOverlay = state.vignette > 0
+      ? `<div style="position:absolute;inset:0;pointer-events:none;background:radial-gradient(circle,transparent 48%, rgba(0,0,0,${(state.vignette / 100 * 0.9).toFixed(2)}) 100%);"></div>`
+      : "";
+    const transform = `scale(${state.zoom.toFixed(2)}) ${state.mirror ? "scaleX(-1)" : ""}`;
+
+    let inspectorHTML = "";
+    if (tab === "camera") {
+      inspectorHTML = `
+        <div class="sec-row">
+          <span class="sec-label">Camera Controls</span>
+          <button class="chip auto" style="height:20px;font-size:9px;" data-reset-cam="1">Reset</button>
+        </div>
+        <div class="sec-row"><span class="kv-label">Zoom</span><span class="sec-val">${state.zoom.toFixed(1)}×</span></div>
+        <div class="chip-row">
+          ${[0.5, 1, 2, 5].map(z => `<button class="chip ${Math.abs(state.zoom - z) < 0.1 ? "on" : ""}" data-zoom="${z}">${z}×</button>`).join("")}
+        </div>
+        <input class="pc-range" type="range" min="0.5" max="5" step="0.1" value="${state.zoom}" data-bind="zoom" />
+        <div class="phone-hr"></div>
+        <div class="sec-row"><span class="kv-label">Exposure</span><span class="sec-val">${state.ev > 0 ? "+" : ""}${state.ev} EV</span></div>
+        <input class="pc-range" type="range" min="-4" max="4" step="1" value="${state.ev}" data-bind="ev" />
+        <div class="phone-hr"></div>
+        <div class="sec-row"><span class="kv-label">Focus</span><span style="font-family:var(--font-code);font-size:9px;color:var(--muted);">Spot (${state.focusX}%, ${state.focusY}%)</span></div>
+        <div class="chip-row">
+          <button class="chip ${state.torch ? "on" : ""}" data-toggle="torch">Torch</button>
+          <button class="chip ${state.aeLock ? "on" : ""}" data-toggle="aeLock">Lock AE/AF</button>
+          <button class="chip ${state.mirror ? "on" : ""}" data-toggle="mirror">Mirror</button>
+        </div>
+        <div class="phone-hr"></div>
+        <div class="sec-row"><span class="kv-label">Rotate</span><span class="sec-val">${state.autoRotate ? "Auto · 0°" : "0°"}</span></div>
+        <div class="chip-row">
+          <button class="chip on">0°</button><button class="chip">90°</button><button class="chip">180°</button><button class="chip">270°</button>
+          <button class="chip auto ${state.autoRotate ? "on" : ""}" data-toggle="autoRotate">Auto</button>
+        </div>
+        <div style="font-size:8.5px;color:var(--dim);">180° flip is instant while recording; click preview to focus.</div>
+      `;
+    } else if (tab === "looks") {
+      inspectorHTML = `
+        <div class="sec-row">
+          <span class="sec-label">Studio Looks</span>
+          <button class="chip auto" style="height:20px;font-size:9px;" data-reset-look="1">Reset</button>
+        </div>
+        <div class="looks-strip" style="grid-template-columns:repeat(4,minmax(0,1fr));gap:5px;">
+          ${LOOKS.map(l => `
+            <button class="look-btn ${state.look === l.id ? "active" : ""}" data-look="${l.id}">
+              <div class="look-swatch" style="height:22px;"><img src="${PHOTO}" alt="${l.label}" style="filter:${l.filter};" /></div>
+              <span>${l.label}</span>
+            </button>
+          `).join("")}
+        </div>
+        <div class="phone-hr"></div>
+        <div class="slider-row">
+          <label>Intensity</label>
+          <input class="pc-range" type="range" min="0" max="100" value="${state.intensity}" data-bind="intensity" />
+          <span class="val">${state.intensity}%</span>
+        </div>
+        <div class="slider-row">
+          <label>Warmth</label>
+          <input class="pc-range" type="range" min="-30" max="30" value="${state.warmth}" data-bind="warmth" />
+          <span class="val">${state.warmth > 0 ? "+" : ""}${state.warmth}</span>
+        </div>
+        <div class="slider-row">
+          <label>Brightness</label>
+          <input class="pc-range" type="range" min="-25" max="25" value="${state.brightness}" data-bind="brightness" />
+          <span class="val">${state.brightness > 0 ? "+" : ""}${state.brightness}</span>
+        </div>
+        <div class="slider-row">
+          <label>Vignette</label>
+          <input class="pc-range" type="range" min="0" max="60" value="${state.vignette}" data-bind="vignette" />
+          <span class="val">${state.vignette}%</span>
+        </div>
+        <div style="font-size:8.5px;color:var(--dim);">Rendered live on phone GPU for preview, recording &amp; webcam.</div>
+      `;
+    } else {
+      inspectorHTML = `
+        <div class="kv-row"><span class="kv-label">Preview</span><div class="chip-row"><button class="chip on">In app</button><button class="chip">Separate</button></div></div>
+        <div class="kv-row"><span class="kv-label">Webcam</span><div class="chip-row"><button class="chip ${!state.vcam ? "on" : ""}" data-toggle="vcam">Off</button><button class="chip ${state.vcam ? "on" : ""}" data-toggle="vcam">Meet / Zoom</button></div></div>
+        ${state.vcam ? `<div style="font-size:8.5px;color:var(--ok);margin-top:-3px;">Streaming to PhoneCam (/dev/video2) · 0° ready</div>` : ""}
+        <div class="kv-row"><span class="kv-label">Camera</span><div class="chip-row"><button class="chip on">Rear</button><button class="chip">Front</button></div></div>
+        <div class="kv-row"><span class="kv-label">Rotate</span><div class="chip-row" style="gap:3px;"><button class="chip on" style="padding:0 3px;">0°</button><button class="chip" style="padding:0 3px;">90°</button><button class="chip" style="padding:0 3px;">180°</button><button class="chip" style="padding:0 3px;">270°</button><button class="chip auto ${state.autoRotate ? "on" : ""}" data-toggle="autoRotate" style="padding:0 5px;">Auto</button></div></div>
+        <div class="kv-row"><span class="kv-label">Quality</span><div class="chip-row"><button class="chip ${state.quality === 720 ? "on" : ""}" data-quality="720">720p</button><button class="chip ${state.quality === 1080 ? "on" : ""}" data-quality="1080">1080p</button></div></div>
+        <div class="kv-row"><span class="kv-label">Max Mbps</span><div class="chip-row">${[4,8,12,16,24].map(b=>`<button class="chip ${state.bitrate===b?'on':''}" data-bitrate="${b}" style="padding:0 3px;">${b}</button>`).join("")}</div></div>
+        <div class="phone-hr"></div>
+        <div class="kv-row"><span class="kv-label">Mic</span><div class="chip-row"><button class="chip ${state.phoneMic ? "on" : ""}" data-mic="phone">Phone</button><button class="chip ${!state.phoneMic ? "on" : ""}" data-mic="laptop">Laptop</button></div></div>
+        <div class="meter-row">
+          <span class="meter-lbl on">${state.phoneMic ? "Phone" : "Laptop"}</span>
+          <div class="meter-bars">${meterHTML(isIdle ? 0 : state.phoneMic ? 14 : 12)}</div>
+          <span class="meter-db">${isIdle ? "— dBFS" : state.phoneMic ? "-16 dBFS" : "-20 dBFS"}</span>
+        </div>
+        <div class="kv-row"><span class="kv-label">Monitor</span><div class="chip-row"><button class="chip">Off</button><button class="chip on">Meter</button><button class="chip">Listen</button></div></div>
+      `;
+    }
+
+    let modalHTML = "";
+    if (p === "connect") {
+      modalHTML = `
+        <div class="modal-overlay">
+          <div class="modal-panel">
+            <div class="sec-row">
+              <span style="font-size:14px;font-weight:680;">Phone connection</span>
+              <button class="chip auto" data-laptop-page="setup">Close</button>
+            </div>
+            <div class="inner-seg tri">
+              <button class="${state.connTab === "usb" ? "active" : ""}" data-conn-tab="usb">USB</button>
+              <button class="${state.connTab === "companion" ? "active" : ""}" data-conn-tab="companion">Companion</button>
+              <button class="${state.connTab === "wifi" ? "active" : ""}" data-conn-tab="wifi">Wi-Fi (ADB)</button>
+            </div>
+            <div class="card" style="padding:8px 10px;gap:4px;">
+              <div class="sec-row">
+                <span style="font-size:11px;font-weight:650;display:inline-flex;align-items:center;gap:6px;"><span class="status-dot ok"></span>${state.connTab === "companion" ? "Connected via Companion (mTLS)" : state.connTab === "usb" ? "Ready on USB" : "Connected via Wi-Fi"}</span>
+              </div>
+              <div style="font-size:9.5px;color:var(--muted);">${state.connTab === "companion" ? "Galaxy M56 · 192.168.43.1:42100 · pinned ECDSA P-256" : state.connTab === "usb" ? "Uses Companion TCP via adb forward when listening, else scrcpy v5.2." : "Active endpoint: 192.168.1.18:37001"}</div>
+            </div>
+            ${state.connTab === "companion" ? `
+              <div class="card" style="padding:9px 10px;gap:6px;">
+                <span class="sec-label">Connection</span>
+                <div class="modal-field" style="color:var(--muted);">Leave blank for Hotspot / mDNS auto-detect</div>
+                <div class="chip-row">
+                  <button class="chip on">Auto-connect</button>
+                  <button class="chip">Unpair</button>
+                </div>
+              </div>
+              <div class="card" style="padding:9px 10px;gap:6px;">
+                <span class="sec-label">Pair new phone</span>
+                <div style="font-size:9.5px;color:var(--muted);">Tap <b>Show 6-digit code</b> on PhoneCam Companion and enter it here.</div>
+                <div class="chip-row">
+                  <div class="modal-field" style="flex:1;letter-spacing:0.2em;font-weight:700;">482 917</div>
+                  <button class="top-cta" style="height:28px;">Pair with code</button>
+                </div>
+              </div>
+            ` : state.connTab === "usb" ? `
+              <div class="card" style="padding:9px 10px;gap:6px;">
+                <span class="sec-label">USB setup</span>
+                <div style="font-size:10px;color:var(--muted);line-height:1.45;">1. Connect your unlocked phone with a USB data cable.<br/>2. Allow USB debugging for this laptop when prompted.</div>
+                <button class="top-cta" style="width:100%;">Check connection</button>
+              </div>
+            ` : `
+              <div class="card" style="padding:9px 10px;gap:6px;">
+                <span class="sec-label">Wireless debugging</span>
+                <div class="modal-field">192.168.1.18:37001</div>
+                <div class="chip-row">
+                  <button class="chip on">Connect</button>
+                  <button class="chip">Find addresses</button>
+                  <button class="chip">Disconnect</button>
+                </div>
+              </div>
+            `}
+          </div>
+        </div>
+      `;
+    }
+
+    return `
+      <div class="laptop-shell ${v.cls}${v.id === "swiss" && state.swissDark ? " swiss-dark" : ""}">
+        <div class="win-bar">
+          <div class="win-dots"><i></i><i></i><i></i></div>
+          <span class="win-title">PhoneCam</span>
+          <span style="font-family:var(--font-code);font-size:9px;">Linux · Wayland</span>
+        </div>
+        <div class="lap-header">
+          <span class="lap-brand">${ICONS.logo}<span>PhoneCam</span></span>
+          <span class="lap-format">${state.quality}p · 30 fps · up to ${state.bitrate} Mbps · MP4</span>
+          <button class="conn-chip" data-laptop-page="connect">
+            <span class="status-dot ${isIdle ? "warn" : "ok"}"></span>
+            <span>${isIdle ? "Companion · Connect" : "Companion · Connected"}</span>
+          </button>
+        </div>
+        <div class="lap-body">
+          <div class="lap-stage-col">
+            <div class="lap-stage" id="lapVf">
+              ${isIdle ? `
+                <div class="vf-idle" style="padding:20px;">
+                  ${ICONS.cam}
+                  <div style="font-size:13px;font-weight:650;color:#f3f5f8;">No phone connected yet</div>
+                  <div style="font-size:10px;color:#9da5b4;max-width:260px;">Open PhoneCam Companion on your phone over Hotspot or Wi-Fi, or plug in a USB cable.</div>
+                  <div class="chip-row" style="margin-top:4px;justify-content:center;">
+                    <button class="top-cta" data-laptop-page="connect">Connect phone</button>
+                    <span class="t-chip" style="background:rgba(255,255,255,0.08);border-color:rgba(255,255,255,0.18);color:#c4f0d8;">/dev/video2 ready</span>
+                  </div>
+                </div>
+              ` : `
+                <img src="${PHOTO}" alt="Desktop live camera preview" style="filter:${flt};transform:${transform};" />
+                ${vignetteOverlay}
+                ${v.id === "pro" ? `<div class="vf-brackets"></div>` : ""}
+                ${tab === "camera" ? `<div class="vf-reticle" style="left:${state.focusX}%;top:${state.focusY}%;"></div>` : ""}
+                <span class="vf-badge tl"><span class="status-dot ${state.recording ? "rec" : "ok"}"></span>${state.recording ? "REC · 02:14" : "PREVIEW"}</span>
+                <span class="vf-badge tr accent-text">${lookObj.label} · ${state.zoom.toFixed(1)}×</span>
+              `}
+            </div>
+            <div class="lap-meta-bar">
+              <span>${isIdle ? "Waiting for phone · mTLS ready" : "HEVC · 30.0 fps · 7.8 Mbps · 4 ms RTT"}</span>
+              <span style="color:var(--fg);font-weight:650;">${state.recording && !isIdle ? "02:14" : "00:00"}</span>
+            </div>
+            <div class="lap-transport">
+              <button class="lap-btn-sec">${isIdle ? "Preview" : "Close preview"}</button>
+              <button class="lap-btn-rec ${state.recording && !isIdle ? "recording" : ""}" data-toggle="recording">
+                <span class="status-dot" style="background:currentColor;"></span>
+                <span>${isIdle ? "Check connection" : state.recording ? "Stop & save" : "Record"}</span>
+              </button>
+            </div>
+            <div class="lap-files">
+              <span style="font-family:var(--font-code);">~/Videos/PhoneCam · 4 takes (1.2 GB)</span>
+              <button class="chip auto" style="height:23px;gap:5px;">${ICONS.folder} Open folder</button>
+            </div>
+          </div>
+          <div class="lap-inspector">
+            <div class="inner-seg tri">
+              <button class="${tab === "setup" ? "active" : ""}" data-laptop-page="setup">Setup</button>
+              <button class="${tab === "camera" ? "active" : ""}" data-laptop-page="camera">Camera</button>
+              <button class="${tab === "looks" ? "active" : ""}" data-laptop-page="looks">Looks</button>
+            </div>
+            ${inspectorHTML}
+          </div>
+        </div>
+        <div class="lap-keys">
+          <span><b>Space</b>Record / stop</span>
+          <span><b>P</b>Preview</span>
+          <span><b>R</b>Rotate</span>
+          <span><b>F</b>Flip</span>
+          <span><b>M</b>Mic</span>
+          <span><b>V</b>View</span>
+        </div>
+        ${modalHTML}
+      </div>
+    `;
+  }
+
+  function renderSpecStrip(v) {
+    return `
+      <div class="spec-strip">
+        <div class="spec-box"><b>Best for</b><span>${v.bestFor}</span></div>
+        <div class="spec-box"><b>Typography</b><span>${v.typeNote}</span></div>
+        <div class="spec-box"><b>Geometry</b><span>${v.geometry}</span></div>
+      </div>
+    `;
+  }
+
+  function render() {
+    const app = document.getElementById("app");
+    const v = VARIANTS[state.variant];
+
+    const topBar = `
+      <div class="toolbar">
+        <div class="toolbar-row">
+          <div class="seg" role="tablist" aria-label="View mode">
+            ${[
+              ["overview", "Compare all 4"],
+              ["side", "Side by side"],
+              ["phone", "Phone pages"],
+              ["laptop", "Laptop pages"],
+            ].map(([id, label]) => `<button role="tab" aria-selected="${state.view === id}" class="${state.view === id ? "active" : ""}" data-view="${id}">${label}</button>`).join("")}
+          </div>
+          ${state.view !== "overview" && state.variant === "swiss" ? `
+            <div class="sub-seg">
+              <button class="pill-btn ${!state.swissDark ? "active" : ""}" data-swiss-mode="light">Light</button>
+              <button class="pill-btn ${state.swissDark ? "active" : ""}" data-swiss-mode="dark">Dark</button>
+            </div>
+          ` : ""}
+          ${state.view !== "overview" ? `
+            <div class="sub-seg">
+              ${Object.values(VARIANTS).map(item => `
+                <button class="pill-btn ${state.variant === item.id ? "active" : ""}" data-variant="${item.id}">
+                  <span class="pill-swatch" style="background:${item.swatches[2]}"></span>
+                  <span>${item.letter} · ${item.name}</span>
+                </button>
+              `).join("")}
+            </div>
+          ` : `<span class="hint-line">Click a card to explore all phone &amp; laptop pages.</span>`}
+        </div>
+      </div>
+    `;
+
+    let mainHTML = "";
+    if (state.view === "overview") {
+      mainHTML = renderOverview();
+    } else if (state.view === "phone") {
+      mainHTML = `
+        <div class="detail-wrap">
+          <div class="page-tabs">
+            <span class="divider-label">Phone page</span>
+            ${[
+              ["live", "Studio · Live"],
+              ["adjust", "Studio · Adjust"],
+              ["idle", "Studio · Idle"],
+              ["connect", "Connect & PIN"],
+              ["dim", "OLED Dim"],
+            ].map(([id, label]) => `<button class="page-tab ${state.phonePage === id ? "active" : ""}" data-phone-page="${id}">${label}</button>`).join("")}
+          </div>
+          <div class="stage-backdrop ${v.cls}${v.id === "swiss" && state.swissDark ? " swiss-dark" : ""}">
+            ${renderPhone(v)}
+          </div>
+          ${renderSpecStrip(v)}
+        </div>
+      `;
+    } else if (state.view === "laptop") {
+      mainHTML = `
+        <div class="detail-wrap">
+          <div class="page-tabs">
+            <span class="divider-label">Laptop page</span>
+            ${[
+              ["setup", "Workspace · Setup"],
+              ["camera", "Workspace · Camera"],
+              ["looks", "Workspace · Looks"],
+              ["connect", "Connection Modal"],
+              ["idle", "Idle / Ready"],
+            ].map(([id, label]) => `<button class="page-tab ${state.laptopPage === id ? "active" : ""}" data-laptop-page="${id}">${label}</button>`).join("")}
+          </div>
+          <div class="stage-backdrop tight ${v.cls}${v.id === "swiss" && state.swissDark ? " swiss-dark" : ""}">
+            ${renderLaptop(v)}
+          </div>
+          ${renderSpecStrip(v)}
+        </div>
+      `;
+    } else {
+      mainHTML = `
+        <div class="detail-wrap">
+          <div class="page-tabs">
+            <span class="divider-label">Laptop</span>
+            ${[
+              ["setup", "Setup"],
+              ["camera", "Camera"],
+              ["looks", "Looks"],
+              ["connect", "Connect"],
+              ["idle", "Idle"],
+            ].map(([id, label]) => `<button class="page-tab ${state.laptopPage === id ? "active" : ""}" data-laptop-page="${id}">${label}</button>`).join("")}
+            <span class="divider-label" style="margin-left:8px;">Phone</span>
+            ${[
+              ["live", "Live"],
+              ["adjust", "Adjust"],
+              ["idle", "Idle"],
+              ["connect", "Connect"],
+              ["dim", "Dim"],
+            ].map(([id, label]) => `<button class="page-tab ${state.phonePage === id ? "active" : ""}" data-phone-page="${id}">${label}</button>`).join("")}
+          </div>
+          <div class="stage-backdrop tight ${v.cls}${v.id === "swiss" && state.swissDark ? " swiss-dark" : ""}">
+            <div class="sbs-grid">
+              ${renderLaptop(v)}
+              ${renderPhone(v)}
+            </div>
+          </div>
+          ${renderSpecStrip(v)}
+        </div>
+      `;
+    }
+
+    app.innerHTML = topBar + mainHTML;
+    bindEvents();
+  }
+
+  function bindEvents() {
+    document.querySelectorAll("[data-view]").forEach(el =>
+      el.addEventListener("click", () => { state.view = el.dataset.view; render(); }));
+    document.querySelectorAll("[data-variant]").forEach(el =>
+      el.addEventListener("click", () => { state.variant = el.dataset.variant; render(); }));
+    document.querySelectorAll("[data-pick-variant]").forEach(el =>
+      el.addEventListener("click", () => { state.variant = el.dataset.pickVariant; state.view = "side"; render(); }));
+    document.querySelectorAll("[data-phone-page]").forEach(el =>
+      el.addEventListener("click", () => { state.phonePage = el.dataset.phonePage; render(); }));
+    document.querySelectorAll("[data-laptop-page]").forEach(el =>
+      el.addEventListener("click", () => { state.laptopPage = el.dataset.laptopPage; render(); }));
+    document.querySelectorAll("[data-conn-tab]").forEach(el =>
+      el.addEventListener("click", () => { state.connTab = el.dataset.connTab; render(); }));
+    document.querySelectorAll("[data-look]").forEach(el =>
+      el.addEventListener("click", () => { state.look = el.dataset.look; render(); }));
+    document.querySelectorAll("[data-zoom]").forEach(el =>
+      el.addEventListener("click", () => { state.zoom = parseFloat(el.dataset.zoom); render(); }));
+    document.querySelectorAll("[data-quality]").forEach(el =>
+      el.addEventListener("click", () => { state.quality = parseInt(el.dataset.quality, 10); render(); }));
+    document.querySelectorAll("[data-bitrate]").forEach(el =>
+      el.addEventListener("click", () => { state.bitrate = parseInt(el.dataset.bitrate, 10); render(); }));
+    document.querySelectorAll("[data-swiss-mode]").forEach(el =>
+      el.addEventListener("click", () => { state.swissDark = el.dataset.swissMode === "dark"; render(); }));
+    document.querySelectorAll("[data-mic]").forEach(el =>
+      el.addEventListener("click", () => { state.phoneMic = el.dataset.mic === "phone"; render(); }));
+    document.querySelectorAll("[data-toggle]").forEach(el =>
+      el.addEventListener("click", () => { const k = el.dataset.toggle; state[k] = !state[k]; render(); }));
+    document.querySelectorAll("[data-reset-look]").forEach(el =>
+      el.addEventListener("click", () => {
+        state.look = "natural"; state.intensity = 75; state.warmth = 0; state.brightness = 0; state.vignette = 0; render();
+      }));
+    document.querySelectorAll("[data-reset-cam]").forEach(el =>
+      el.addEventListener("click", () => {
+        state.zoom = 1.0; state.ev = 0; state.torch = false; state.aeLock = false; state.focusX = 52; state.focusY = 42; render();
+      }));
+    document.querySelectorAll("[data-copy]").forEach(el =>
+      el.addEventListener("click", () => {
+        state.copiedIp = el.dataset.copy;
+        render();
+        setTimeout(() => { state.copiedIp = ""; render(); }, 1400);
+      }));
+    document.querySelectorAll("[data-bind]").forEach(el => {
+      el.addEventListener("input", () => {
+        state[el.dataset.bind] = parseFloat(el.value);
+        render();
+      });
+    });
+    ["phoneVf", "lapVf"].forEach(id => {
+      const vf = document.getElementById(id);
+      if (vf) vf.addEventListener("click", (e) => {
+        if (e.target.closest("button")) return;
+        const r = vf.getBoundingClientRect();
+        state.focusX = Math.max(8, Math.min(92, Math.round((e.clientX - r.left) / r.width * 100)));
+        state.focusY = Math.max(12, Math.min(88, Math.round((e.clientY - r.top) / r.height * 100)));
+        render();
+      });
+    });
+  }
+
+  render();
+})();
+</script>
+</body>
+</html>

@@ -62,6 +62,10 @@ def write_dependency_inventory(stage, metadata):
                 if (directory / ".git").exists()
             )
             notices.add(rune_root / "LICENSE")
+            if name == "rune":
+                notices.add(rune_root / "THIRD_PARTY_NOTICES.md")
+            if name == "rune-text-fonts":
+                notices.update((source_dir / "assets").glob("*-LICENSE.txt"))
         if notices:
             license_dir = stage / "licenses" / f"{name}-{version}"
             license_dir.mkdir(parents=True, exist_ok=True)

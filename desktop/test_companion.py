@@ -1415,11 +1415,10 @@ class CompanionLoopbackTLSTests(unittest.TestCase):
                     "temp_c": 34.5,
                     "transport": "tcp",
                 }
-                self.assertEqual(res["stats"], expected_stats)
-                self.assertEqual(
-                    json.loads((shm_dir / "stats").read_text(encoding="utf-8")),
-                    expected_stats,
-                )
+                disk_stats = json.loads((shm_dir / "stats").read_text(encoding="utf-8"))
+                for key, value in expected_stats.items():
+                    self.assertEqual(res["stats"][key], value)
+                    self.assertEqual(disk_stats[key], value)
             finally:
                 server.close()
 

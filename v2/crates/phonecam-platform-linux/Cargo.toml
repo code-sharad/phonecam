@@ -7,9 +7,7 @@ license.workspace = true
 [lints]
 workspace = true
 
-[dependencies]
+[target.'cfg(target_os = "linux")'.dependencies]
 phonecam-core.workspace = true
 phonecam-media.workspace = true
-
-[target.'cfg(target_os = "linux")'.dependencies]
 libc.workspace = true

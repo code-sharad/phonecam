@@ -1349,10 +1349,16 @@ class CompanionLoopbackTLSTests(unittest.TestCase):
         self.assertEqual(cmd[-1], "pipe:1")
         vcam_cmd = cp.build_v4l2_ffmpeg_cmd(codec="h264", width=1280, height=720, v4l2_device="/dev/video3")
         self.assertIn("v4l2", vcam_cmd)
-        self.assertIn("yuv420p", vcam_cmd)
+        self.assertIn("yuyv422", vcam_cmd)
         self.assertEqual(vcam_cmd[-1], "/dev/video3")
         with self.assertRaisesRegex(cp.CompanionError, "Invalid virtual camera"):
             cp.build_v4l2_ffmpeg_cmd(v4l2_device="/etc/passwd")
+        self.assertTrue(cp.valid_vdev_dir("/dev/shm/phonecam-vdev-abc123"))
+        self.assertFalse(cp.valid_vdev_dir("/tmp/phonecam-vdev-abc123"))
+        self.assertFalse(cp.valid_vdev_dir("/dev/shm/phonecam-vdev-../bad"))
+        sock_cmd = cp.build_vcam_sock_ffmpeg_cmd(codec="hevc", dst_w=1920, dst_h=1080)
+        self.assertIn("yuyv422", sock_cmd)
+        self.assertIn("force_original_aspect_ratio=decrease", " ".join(sock_cmd))
 
     def test_preview_embedded_writes_rgba_frame_and_stops_cleanly(self):
         with tempfile.TemporaryDirectory() as tmp:

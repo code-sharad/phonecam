@@ -4,7 +4,7 @@ namespace phonecam
 @derive(Copy, Eq) enum Monitor { Off, Meter, Listen }
 @derive(Copy, Eq) enum ConnOp { None, Pair, Connect, Disconnect, Scan, CompProbe, CompPairCode, CompUnpair }
 @derive(Eq) enum Msg {
-    Refresh, Lens(bool), Rotate(u64), Mic(bool), Start(Mode), Tick, Folder, Quit, Ignore
+    Refresh, Lens(bool), Rotate(u64), Mic(bool), Start(Mode), Tick, VdevTick, Folder, Quit, Ignore
     View(bool), Quality(u64), Bitrate(u64), MonitorMic(Monitor), Webcam(bool)
     Boot, OpenConn, CloseConn, TransportSel(Transport)
     PairAddr(str), PairCode(str), ConnectAddr(str)
@@ -28,8 +28,12 @@ struct State {
     pending_rotate_restart: i64 = -1
     phone: bool = true
     embedded: bool = true
-    vcam: bool = false
+    vcam: bool = true
     vcam_dev: str = ""
+    vdev_dir: str = ""
+    vdev_vcam_dev: str = ""
+    vdev_vmic_name: str = ""
+    vdev_warn: str = ""
     quality: u64 = 1080
     bitrate: u64 = 8
     monitor: Monitor = .Meter
@@ -418,6 +422,121 @@ fn send_ctrl(mut child: Option<std.sys.IoChild>, json_line: str) needs { std.sys
     }
 }
 
+fn valid_vdev_dir(path: str) -> bool {
+    if !path.starts_with("/dev/shm/phonecam-vdev-") || path.len() <= 23u64 { return false }
+    true
+}
+
+fn vdev_send(mut vdev_child: Option<std.sys.IoChild>, json_line: str) needs { std.sys.Process } {
+    let old = std.mem.replace(mut vdev_child, .None)
+    if move old is .Some(c) {
+        let payload = std.bytes.of_str("$json_line\n")
+        try {
+            c.write_all(payload)?
+        } catch {
+            std.sys.IoError { .. } => {}
+        }
+        let prev = std.mem.replace(mut vdev_child, .Some(move c))
+        if move prev is .Some(p) { finish(move p) }
+    }
+}
+
+fn vdev_session_json(s: State) -> str {
+    if s.source.is_empty() || s.stopping || (s.mode != .Preview && s.mode != .Record) {
+        return "{\"cmd\":\"session\",\"dir\":\"\"}"
+    }
+    let (w, h) = preview_shape(s.rotation, s.quality)
+    let view = if s.embedded { "embedded" } else { "separate" }
+    let mic = if s.phone { "phone" } else { "laptop" }
+    "{\"cmd\":\"session\",\"dir\":\"${s.source}\",\"width\":$w,\"height\":$h,\"view\":\"$view\",\"mic\":\"$mic\"}"
+}
+
+fn vdev_spawn(s: State, mut vdev_child: Option<std.sys.IoChild>) -> bool needs { std.sys.Process } {
+    let cmd = std.sys.command("python3")
+    std.sys.arg(mut cmd, "virtual_devices.py")
+    std.sys.arg(mut cmd, "--quality")
+    std.sys.arg(mut cmd, "${s.quality}")
+    if s.vcam { std.sys.arg(mut cmd, "--vcam") }
+    try {
+        let c = std.sys.spawn_io(cmd, std.sys.SpawnOptions {
+            stdin: .Pipe, stdout: .Capture, stderr: .Inherit, own_group: true, reset_sigpipe: true
+        })?
+        let old = std.mem.replace(mut vdev_child, .Some(move c))
+        if move old is .Some(prev) { finish(move prev) }
+        true
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+}
+
+fn receive_vdev(mut s: State, text: str) -> bool {
+    let got_dir = false
+    for line in text.lines() {
+        let parts = line.split(" ")
+        if parts.len() < 2 { continue }
+        let name = parts[0]
+        if name == "vdev" {
+            let dir = parts[1].trim()
+            if valid_vdev_dir(dir) {
+                s.vdev_dir = dir.clone()
+                got_dir = true
+            }
+        } else if name == "vcam" {
+            let dev = parts[1].trim()
+            if dev == "off" {
+                s.vdev_vcam_dev = ""
+                if !s.vcam { s.vcam_dev = "" }
+            } else {
+                s.vdev_vcam_dev = dev.clone()
+                s.vcam_dev = dev.clone()
+                s.vdev_warn = ""
+            }
+        } else if name == "vmic" {
+            let mname = parts[1].trim()
+            s.vdev_vmic_name = if mname == "off" { "" } else { mname.clone() }
+        } else if name == "warn" {
+            if parts.len() >= 3 {
+                let comp_len = parts[1].len()
+                let prefix = 6 + comp_len
+                if prefix < line.len() {
+                    s.vdev_warn = line[prefix..line.len()].clone()
+                }
+            } else if line.len() > 5 {
+                s.vdev_warn = line[5..line.len()].clone()
+            }
+        }
+    }
+    got_dir
+}
+
+fn vdev_tick(mut s: State, mut cmds: ui.Cmds<Msg>, mut vdev_child: Option<std.sys.IoChild>) needs { std.sys.Process } {
+    let old = std.mem.replace(mut vdev_child, .None)
+    if move old is .Some(c) {
+        let bytes = std.bytes.Bytes.new()
+        let got_dir = false
+        try {
+            let _ = c.read_stdout_within(mut bytes, 0u64)?
+            if bytes.len() > 0 { got_dir = receive_vdev(mut s, bytes.to_str()?) }
+        } catch {
+            std.sys.IoError { .. } => {}
+            std.Malformed { .. } => {}
+        }
+        let done = try { c.try_wait()? } catch { std.sys.IoError { .. } => .Some(.Unknown) }
+        if done.is_none() {
+            put(mut vdev_child, move c)
+            if got_dir && !s.source.is_empty() {
+                vdev_send(mut vdev_child, vdev_session_json(s))
+            }
+            cmds.after(std.time.millis(200), .VdevTick)
+            return
+        }
+        try { let _ = c.close()? } catch { std.sys.IoError { .. } => {} }
+        s.vdev_dir = ""
+        s.vdev_vcam_dev = ""
+        s.vdev_vmic_name = ""
+    }
+}
+
 fn saved_endpoint(s: State) -> str {
     match s.transport {
         .Usb => ""
@@ -744,7 +863,7 @@ fn start(mut s: State, mode: Mode, mut cmds: ui.Cmds<Msg>, mut child: Option<std
     reset_cam_state(mut s)
     if mode != .Preview && s.monitor == .Listen { s.monitor = .Meter }
     let endpoint = saved_endpoint(s)
-    if s.vcam && mode != .Test { s.vcam_dev = detect_vcam() }
+    if s.vcam && mode != .Test && s.vdev_dir.is_empty() { s.vcam_dev = detect_vcam() }
     if s.transport != .Companion && (mode != .Test || s.phone) {
         s.link = detect(s.transport, endpoint)
         if s.link != .Ready { return }
@@ -765,7 +884,12 @@ fn start(mut s: State, mode: Mode, mut cmds: ui.Cmds<Msg>, mut child: Option<std
     })
     std.sys.arg(mut cmd, match s.transport { .Usb => "usb", .Wifi => "wifi", .Companion => "companion" })
     std.sys.arg(mut cmd, endpoint)
-    if s.vcam && mode != .Test { std.sys.arg(mut cmd, "--vcam") }
+    if !s.vdev_dir.is_empty() && mode != .Test {
+        std.sys.arg(mut cmd, "--vdev-dir")
+        std.sys.arg(mut cmd, s.vdev_dir.clone())
+    } else if s.vcam && mode != .Test {
+        std.sys.arg(mut cmd, "--vcam")
+    }
     if s.auto_rotate && mode != .Test { std.sys.arg(mut cmd, "--auto-rotate") }
     try {
         let c = std.sys.spawn_io(cmd, std.sys.SpawnOptions {
@@ -843,9 +967,11 @@ fn receive(mut s: State, text: str) {
     }
 }
 
-fn tick(mut s: State, mut cmds: ui.Cmds<Msg>, mut child: Option<std.sys.IoChild>) needs { std.sys.Process } {
+fn tick(mut s: State, mut cmds: ui.Cmds<Msg>, mut child: Option<std.sys.IoChild>,
+        mut vdev_child: Option<std.sys.IoChild>) needs { std.sys.Process } {
     let old = std.mem.replace(mut child, .None)
     if move old is .Some(c) {
+        let prev_source = s.source.clone()
         let bytes = std.bytes.Bytes.new()
         try {
             let _ = c.read_stdout_within(mut bytes, 0u64)?
@@ -856,6 +982,9 @@ fn tick(mut s: State, mut cmds: ui.Cmds<Msg>, mut child: Option<std.sys.IoChild>
             }
             std.Malformed { .. } => s.notice = "Unreadable capture status."
         }
+        if s.source != prev_source && !s.source.is_empty() && !s.vdev_dir.is_empty() {
+            vdev_send(mut vdev_child, vdev_session_json(s))
+        }
         if s.pending_rotate_restart >= 0i64 && s.mode == .Preview && !s.stopping && s.auto_rotate {
             let still_running = try { c.try_wait()? } catch { std.sys.IoError { .. } => .Some(.Unknown) }
             if still_running.is_none() {
@@ -863,7 +992,7 @@ fn tick(mut s: State, mut cmds: ui.Cmds<Msg>, mut child: Option<std.sys.IoChild>
                 s.pending_rotate_restart = -1i64
                 set_rotation(mut s, next_rot)
                 put(mut child, move c)
-                stop(mut s, .Preview, mut child)
+                stop(mut s, .Preview, mut child, mut vdev_child)
                 let poll_ms = if s.embedded { 25 } else { 50 }
                 cmds.after(std.time.millis(poll_ms), .Tick)
                 return
@@ -896,6 +1025,9 @@ fn tick(mut s: State, mut cmds: ui.Cmds<Msg>, mut child: Option<std.sys.IoChild>
         s.metering = false
         s.source = ""
         s.last_frame_seq = ""
+        if !s.vdev_dir.is_empty() {
+            vdev_send(mut vdev_child, "{\"cmd\":\"session\",\"dir\":\"\"}")
+        }
         reset_cam_state(mut s)
         if s.next != .Preview && s.monitor == .Listen { s.monitor = .Meter }
         s.stopping = false
@@ -906,27 +1038,33 @@ fn tick(mut s: State, mut cmds: ui.Cmds<Msg>, mut child: Option<std.sys.IoChild>
     }
 }
 
-fn stop(mut s: State, next: Mode, mut child: Option<std.sys.IoChild>) needs { std.sys.Process } {
+fn stop(mut s: State, next: Mode, mut child: Option<std.sys.IoChild>,
+        mut vdev_child: Option<std.sys.IoChild>) needs { std.sys.Process } {
     let old = std.mem.replace(mut child, .None)
     if move old is .Some(c) {
         s.stopping = true
         s.metering = false
         s.next = next
         s.notice = if s.mode == .Record { "Saving MP4…" } else { "Stopping…" }
+        if !s.vdev_dir.is_empty() {
+            vdev_send(mut vdev_child, "{\"cmd\":\"session\",\"dir\":\"\"}")
+        }
         c.close_stdin()
         put(mut child, move c)
     }
 }
 
 fn update(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>, mut child: Option<std.sys.IoChild>,
-          mut conn_child: Option<std.sys.IoChild>) needs { std.sys.Process } {
+          mut conn_child: Option<std.sys.IoChild>,
+          mut vdev_child: Option<std.sys.IoChild>) needs { std.sys.Process } {
     match msg {
         .Ignore => {}
         .ToggleTheme => { s.light_mode = !s.light_mode }
         .Quit => {
             if s.sheet { close_sheet(mut s) } else { cmds.quit() }
         }
-        .Tick => tick(mut s, mut cmds, mut child)
+        .Tick => tick(mut s, mut cmds, mut child, mut vdev_child)
+        .VdevTick => vdev_tick(mut s, mut cmds, mut vdev_child)
         .ConnTick => conn_tick(mut s, mut cmds, mut conn_child)
         .Boot => {
             if s.transport == .Wifi && !s.last_wifi.is_empty() && s.conn_op == .None && s.mode == .Idle {
@@ -1245,12 +1383,12 @@ fn update(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>, mut child: Option
                 } else if s.mode == .Preview {
                     s.auto_rotate = false
                     set_rotation(mut s, target)
-                    stop(mut s, .Preview, mut child)
+                    stop(mut s, .Preview, mut child, mut vdev_child)
                 }
             } else if editable(s) {
                 s.auto_rotate = false
                 set_rotation(mut s, target)
-                if s.mode == .Preview { stop(mut s, .Preview, mut child) }
+                if s.mode == .Preview { stop(mut s, .Preview, mut child, mut vdev_child) }
             }
         }
         .CamAutoRotate(enabled) => {
@@ -1355,8 +1493,8 @@ fn update(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>, mut child: Option
             if s.sheet { return }
             if s.stopping { return }
             if s.mode == .Idle { start(mut s, mode, mut cmds, mut child) }
-            else if s.mode == mode { stop(mut s, .Idle, mut child) }
-            else if s.mode == .Preview { stop(mut s, mode, mut child) }
+            else if s.mode == mode { stop(mut s, .Idle, mut child, mut vdev_child) }
+            else if s.mode == .Preview { stop(mut s, mode, mut child, mut vdev_child) }
         }
         _ => {
             if s.sheet { return }
@@ -1374,7 +1512,17 @@ fn update(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>, mut child: Option
                 .View(embedded) => s.embedded = embedded
                 .Webcam(on) => {
                     s.vcam = on
-                    if on {
+                    if !s.vdev_dir.is_empty() {
+                        skip_restart = true
+                        vdev_send(mut vdev_child, if on {
+                            "{\"cmd\":\"vcam\",\"enabled\":true}"
+                        } else {
+                            "{\"cmd\":\"vcam\",\"enabled\":false}"
+                        })
+                        if on && !s.source.is_empty() {
+                            vdev_send(mut vdev_child, vdev_session_json(s))
+                        }
+                    } else if on {
                         s.vcam_dev = detect_vcam()
                         if s.vcam_dev.is_empty() { skip_restart = true }
                     }
@@ -1387,7 +1535,7 @@ fn update(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>, mut child: Option
             if before != preferences(s) || monitor != s.monitor {
                 s.notice = ""
                 s.failed = false
-                if s.mode == .Preview && !skip_restart { stop(mut s, .Preview, mut child) }
+                if s.mode == .Preview && !skip_restart { stop(mut s, .Preview, mut child, mut vdev_child) }
             }
         }
     }
@@ -1428,19 +1576,19 @@ test "restore keeps preferred meter mode without auto-listening" {
 test "wireless preferences round trip and ignore bad saved addresses" {
     let s = State { link: .Ready, transport: .Wifi, last_wifi: "192.168.1.5:37001", pair_code: "123456" }
     let text = preferences(s)
-    assert text == "back 0 phone 1080 8 embedded meter wifi 192.168.1.5:37001 - novcam"
+    assert text == "back 0 phone 1080 8 embedded meter wifi 192.168.1.5:37001 - vcam"
     assert !text.contains("123456")
     let other = State { link: .Missing }
     restore(mut other, text)
-    assert other.transport == .Wifi && other.last_wifi == "192.168.1.5:37001" && !other.vcam
+    assert other.transport == .Wifi && other.last_wifi == "192.168.1.5:37001" && other.vcam
     assert other.active_wifi.is_empty()
     restore(mut other, "back 0 phone 1080 8 embedded meter wifi not-an-address")
     assert other.last_wifi == "192.168.1.5:37001"
     let fresh = State { link: .Missing }
     restore(mut fresh, "back 0 phone 1080 8 embedded meter wifi -")
-    assert fresh.transport == .Wifi && fresh.last_wifi.is_empty() && !fresh.vcam
-    restore(mut fresh, "back 0 phone 1080 8 embedded meter usb 192.168.1.5:37001")
-    assert fresh.transport == .Usb && fresh.last_wifi == "192.168.1.5:37001"
+    assert fresh.transport == .Wifi && fresh.last_wifi.is_empty() && fresh.vcam
+    restore(mut fresh, "back 0 phone 1080 8 embedded meter usb 192.168.1.5:37001 - novcam")
+    assert fresh.transport == .Usb && fresh.last_wifi == "192.168.1.5:37001" && !fresh.vcam
     let comp = State { link: .Missing, comp_code: "654321" }
     restore(mut comp, "front 90 phone 1080 8 embedded meter companion - 192.0.2.1:42100 vcam")
     assert comp.transport == .Companion && comp.last_companion == "192.0.2.1:42100" && comp.vcam
@@ -1615,4 +1763,19 @@ test "per-lens rotation, parity, auto-rotate preferences, and control JSON" {
     loaded.mode = .Record
     apply_cam_state(mut loaded, "{\"source\":\"phone\",\"requested_rotation\":0,\"auto_rotate\":true}")
     assert loaded.pending_rotate_restart == -1i64
+}
+
+test "virtual devices hub status parsing and session JSON" {
+    let s = State { link: .Ready, mode: .Preview, rotation: 90, quality: 1080, source: "/dev/shm/phonecam-abc" }
+    let got = receive_vdev(mut s, "vdev /dev/shm/phonecam-vdev-xyz\nvmic phonecam_mic\nvcam /dev/video2\n")
+    assert got
+    assert s.vdev_dir == "/dev/shm/phonecam-vdev-xyz"
+    assert s.vdev_vmic_name == "phonecam_mic"
+    assert s.vdev_vcam_dev == "/dev/video2" && s.vcam_dev == "/dev/video2"
+    let payload = vdev_session_json(s)
+    assert payload == "{\"cmd\":\"session\",\"dir\":\"/dev/shm/phonecam-abc\",\"width\":1080,\"height\":1920,\"view\":\"embedded\",\"mic\":\"phone\"}"
+    let _ = receive_vdev(mut s, "vcam off\nvmic off\n")
+    assert s.vdev_vcam_dev.is_empty() && s.vdev_vmic_name.is_empty()
+    s.mode = .Idle
+    assert vdev_session_json(s) == "{\"cmd\":\"session\",\"dir\":\"\"}"
 }

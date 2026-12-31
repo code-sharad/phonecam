@@ -384,8 +384,10 @@ pub fn main() -> u8 {
         }
         let child: Option<std.sys.IoChild> = .None
         let conn_child: Option<std.sys.IoChild> = .None
+        let vdev_child: Option<std.sys.IoChild> = .None
         defer { if move child is .Some(c) { finish(move c) } }
         defer { if move conn_child is .Some(c) { c.abort() } }
+        defer { if move vdev_child is .Some(c) { finish(move c) } }
         let saved = preferences(s)
         let saved_light = s.light_mode
         let r = ui.app.Runner.open<ui.app.Main, Msg>()
@@ -395,16 +397,22 @@ pub fn main() -> u8 {
             |_state, mut sh| { sh.window(ui.app.MAIN, "PhoneCam", 1040.0, 600.0) },
             |_id, state, mut v| { draw(state, mut v) },
             |mut state, move msg, mut cmds| {
-                update(mut state, move msg, mut cmds, mut child, mut conn_child)
+                update(mut state, move msg, mut cmds, mut child, mut conn_child, mut vdev_child)
             }) {
             if !booted {
                 booted = true
+                if vdev_spawn(s, mut vdev_child) {
+                    let _ = ui.app.Runner.send(mut r, mut s, ui.app.MAIN, .VdevTick,
+                        |mut state, move msg, mut cmds| {
+                            update(mut state, move msg, mut cmds, mut child, mut conn_child, mut vdev_child)
+                        })
+                }
                 let need_wifi_boot = s.transport == .Wifi && !s.last_wifi.is_empty() && s.link != .Ready
                 let need_comp_boot = s.transport == .Companion && s.comp_paired
                 if need_wifi_boot || need_comp_boot {
                     let _ = ui.app.Runner.send(mut r, mut s, ui.app.MAIN, .Boot,
                         |mut state, move msg, mut cmds| {
-                            update(mut state, move msg, mut cmds, mut child, mut conn_child)
+                            update(mut state, move msg, mut cmds, mut child, mut conn_child, mut vdev_child)
                         })
                 }
             }

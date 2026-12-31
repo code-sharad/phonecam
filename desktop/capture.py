@@ -163,9 +163,13 @@ def resolve_v4l2_device(requested):
     return requested
 
 
+def valid_vdev_dir(path):
+    return isinstance(path, str) and bool(re.fullmatch(r"/dev/shm/phonecam-vdev-[A-Za-z0-9_-]+", path))
+
+
 def phone_command(lens, rotation, mic, mode, path, quality="1080", bitrate="8",
                   view="embedded", monitor="off", transport="usb", endpoint="",
-                  v4l2_device=""):
+                  v4l2_device="", vdev_dir=""):
     if transport == "wifi":
         if not valid_endpoint(endpoint):
             raise CaptureError("Invalid Wi-Fi address.")
@@ -189,7 +193,7 @@ def phone_command(lens, rotation, mic, mode, path, quality="1080", bitrate="8",
                 f"--camera-size={width}x{height}", "--camera-fps=30", f"--video-bit-rate={bitrate}M",
                 f"--capture-orientation={rotation}", "--video-codec=h264",
                 "--window-title=" + ("PhoneCam Recording" if mode == "record" else "PhoneCam Preview")]
-    if mic == "phone" and (mode != "preview" or monitor != "off"):
+    if mic == "phone" and (mode != "preview" or monitor != "off" or bool(vdev_dir)):
         cmd += ["--audio-source=mic", "--audio-codec=aac", "--require-audio"]
         if mode != "preview" or monitor != "listen":
             cmd.append("--no-audio-playback")
@@ -197,7 +201,7 @@ def phone_command(lens, rotation, mic, mode, path, quality="1080", bitrate="8",
         cmd += ["--no-audio"]
     if mode in ("record", "test"):
         cmd += [f"--record={path}"]
-    if mode != "test" and v4l2_device:
+    if mode != "test" and v4l2_device and not vdev_dir:
         if not valid_v4l2_device(v4l2_device):
             raise CaptureError("Invalid virtual camera device.")
         cmd += [f"--v4l2-sink={v4l2_device}"]
@@ -468,13 +472,13 @@ def _remove_usb_forward(local_port):
 
 def capture(mode, lens, rotation, mic, quality="1080", bitrate="8",
             view="embedded", monitor="off", transport="usb", endpoint="",
-            v4l2_device=""):
+            v4l2_device="", vdev_dir=""):
     if mode == "test":
         test_mic(mic, transport, endpoint)
         return
     if mode == "preview":
         cmd = phone_command(lens, rotation, mic, mode, None, quality, bitrate, view, monitor,
-                            transport, endpoint, v4l2_device=v4l2_device)
+                            transport, endpoint, v4l2_device=v4l2_device, vdev_dir=vdev_dir)
         stopped, code = listen([cmd], mode, 0, monitor=monitor, local=mic == "laptop",
                                embedded=view == "embedded", transport=transport)
         if not stopped and code:
@@ -491,7 +495,7 @@ def capture(mode, lens, rotation, mic, quality="1080", bitrate="8",
         commands = [laptop_command(wav, False)] if wav else []
         commands.append(phone_command(lens, rotation, mic, mode, raw, quality, bitrate, view,
                                       transport=transport, endpoint=endpoint,
-                                      v4l2_device=v4l2_device))
+                                      v4l2_device=v4l2_device, vdev_dir=vdev_dir))
         start = time.monotonic()
         stopped, code = listen(commands, "record", 0, wav, embedded=view == "embedded",
                                transport=transport)
@@ -527,6 +531,7 @@ if __name__ == "__main__":
             sys.exit(1)
         args = sys.argv[1:]
         vcam_req = ""
+        vdev_dir = ""
         device_id = None
         auto_rotate = False
         cleaned_args = []
@@ -537,6 +542,13 @@ if __name__ == "__main__":
                 vcam_req = "auto"
             elif arg.startswith("--vcam="):
                 vcam_req = arg[len("--vcam="):]
+            elif arg == "--vdev-dir":
+                if i + 1 >= len(args):
+                    raise CaptureError("Missing value for --vdev-dir.")
+                vdev_dir = args[i + 1]
+                i += 1
+            elif arg.startswith("--vdev-dir="):
+                vdev_dir = arg[len("--vdev-dir="):]
             elif arg == "--device-id":
                 if i + 1 >= len(args):
                     raise CaptureError("Missing value for --device-id.")
@@ -550,6 +562,8 @@ if __name__ == "__main__":
                 cleaned_args.append(arg)
             i += 1
         args = cleaned_args
+        if vdev_dir and not valid_vdev_dir(vdev_dir):
+            raise CaptureError("Invalid virtual device directory.")
         transport, endpoint = "usb", ""
         if len(args) == 8:
             mode, lens, rotation, mic, quality, bitrate, view, monitor = args
@@ -571,9 +585,13 @@ if __name__ == "__main__":
             if not companion.valid_endpoint(endpoint) and not companion.valid_host(endpoint):
                 raise CaptureError("Invalid phone address.")
         require_tools(mode, mic, monitor, mic == "laptop", transport)
-        v4l2_device = resolve_v4l2_device(vcam_req) if mode != "test" else ""
+        v4l2_device = resolve_v4l2_device(vcam_req) if (mode != "test" and not vdev_dir) else ""
         if v4l2_device and not shutil.which("ffmpeg"):
             raise CaptureError("Install ffmpeg before using virtual camera.")
+        if vdev_dir:
+            os.environ["PHONECAM_VDEV_DIR"] = vdev_dir
+        else:
+            os.environ.pop("PHONECAM_VDEV_DIR", None)
         with tempfile.TemporaryDirectory(prefix="phonecam-", dir="/dev/shm") as session:
             usb_comp = None
             if transport == "usb":
@@ -594,6 +612,7 @@ if __name__ == "__main__":
                         preconnected=preconnected,
                         persist_ip=False,
                         v4l2_device=v4l2_device,
+                        vdev_dir=vdev_dir,
                         auto_rotate=auto_rotate,
                     )
                     if mode == "preview" and not res.get("stopped", True):
@@ -618,6 +637,7 @@ if __name__ == "__main__":
                         device_id=device_id,
                         on_report=report, watch_stdin=True,
                         v4l2_device=v4l2_device,
+                        vdev_dir=vdev_dir,
                         auto_rotate=auto_rotate,
                     )
                     if mode == "preview" and not res.get("stopped", True):
@@ -638,7 +658,7 @@ if __name__ == "__main__":
                     if mode != "test" or mic == "phone":
                         raise CaptureError("Preview client missing. Reinstall PhoneCam.")
                 capture(mode, lens, rotation, mic, quality, bitrate, view, monitor,
-                        transport, endpoint, v4l2_device=v4l2_device)
+                        transport, endpoint, v4l2_device=v4l2_device, vdev_dir=vdev_dir)
     except CaptureError as exc:
         report("error " + str(exc))
         sys.exit(1)

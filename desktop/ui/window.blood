@@ -235,12 +235,20 @@ fn muted_text(mut v: ui.View<Msg>, p: Palette) -> ui.StyleId {
 fn vcam_tip_text(vcam_dev: str, rotation: u64, mode: Mode) -> str {
     if vcam_dev.is_empty() {
         "Driver not loaded. Run: sudo modprobe v4l2loopback video_nr=2 card_label=\"PhoneCam\" exclusive_caps=1"
-    } else if rotation % 180 != 0 {
-        "Use 0° landscape for Google Meet / Zoom."
+    } else if vcam_dev == "pipewire" {
+        if mode == .Preview || mode == .Record {
+            "Live on PipeWire (PhoneCam) · Select it in PipeWire apps."
+        } else {
+            "Ready on PipeWire (PhoneCam) · Load v4l2loopback for all V4L2 apps."
+        }
     } else if mode == .Preview || mode == .Record {
-        "Streaming to PhoneCam ($vcam_dev) · Select it in Meet / Zoom."
+        if rotation % 180 != 0 {
+            "Streaming portrait fit to PhoneCam ($vcam_dev) · Visible in all apps & browsers."
+        } else {
+            "Streaming to PhoneCam ($vcam_dev) · Visible in all apps & browsers."
+        }
     } else {
-        "Ready ($vcam_dev) · Start Preview to use in Meet / Zoom."
+        "Ready ($vcam_dev) · Visible in all apps & browsers (start Preview for live video)."
     }
 }
 
@@ -492,7 +500,7 @@ fn monitor_panel(s: State, mut v: ui.View<Msg>, width: f32, p: Palette) {
             v.row("webcam", row) { mut v =>
                 v.text_box("vcam_label", "Webcam", left, .Hug, label)
                 button(mut v, "Off", .Webcam(false), !s.vcam, edit, p)
-                button(mut v, "Meet / Zoom", .Webcam(true), s.vcam, edit, p)
+                button(mut v, "All apps", .Webcam(true), s.vcam, edit, p)
             }
             if s.vcam {
                 let vcam_style = if s.vcam_dev.is_empty() {
@@ -501,6 +509,15 @@ fn monitor_panel(s: State, mut v: ui.View<Msg>, width: f32, p: Palette) {
                     v.style(ui.Style { color: .Some(color(p.ok)), font: ui.Font.sized(11.5, 0) })
                 }
                 v.text_box("vcam_tip", vcam_tip_text(s.vcam_dev, s.rotation, s.mode), .Fill, .Hug, vcam_style)
+            }
+            if !s.vdev_vmic_name.is_empty() {
+                let vmic_style = v.style(ui.Style { color: .Some(color(p.ok)), font: ui.Font.sized(11.5, 0) })
+                let vmic_note = if s.phone && (s.mode == .Preview || s.mode == .Record) {
+                    "Virtual mic live: PhoneCam Mic (all apps & browsers)"
+                } else {
+                    "Virtual mic ready: PhoneCam Mic (all apps & browsers)"
+                }
+                v.text_box("vmic_tip", vmic_note, .Fill, .Hug, vmic_style)
             }
             v.row("lens", row) { mut v =>
                 v.text_box("camera", "Camera", left, .Hug, label)
@@ -1039,8 +1056,9 @@ test "connection status helpers map states cleanly" {
 
 test "vcam_tip_text reports driver state, orientation, and streaming state" {
     assert vcam_tip_text("", 0, .Idle).contains("sudo modprobe v4l2loopback")
-    assert vcam_tip_text("/dev/video2", 90, .Preview) == "Use 0° landscape for Google Meet / Zoom."
-    assert vcam_tip_text("/dev/video2", 0, .Idle) == "Ready (/dev/video2) · Start Preview to use in Meet / Zoom."
-    assert vcam_tip_text("/dev/video2", 0, .Preview) == "Streaming to PhoneCam (/dev/video2) · Select it in Meet / Zoom."
-    assert vcam_tip_text("/dev/video2", 0, .Record) == "Streaming to PhoneCam (/dev/video2) · Select it in Meet / Zoom."
+    assert vcam_tip_text("/dev/video2", 90, .Preview) == "Streaming portrait fit to PhoneCam (/dev/video2) · Visible in all apps & browsers."
+    assert vcam_tip_text("/dev/video2", 0, .Idle) == "Ready (/dev/video2) · Visible in all apps & browsers (start Preview for live video)."
+    assert vcam_tip_text("/dev/video2", 0, .Preview) == "Streaming to PhoneCam (/dev/video2) · Visible in all apps & browsers."
+    assert vcam_tip_text("/dev/video2", 0, .Record) == "Streaming to PhoneCam (/dev/video2) · Visible in all apps & browsers."
+    assert vcam_tip_text("pipewire", 0, .Idle).contains("PipeWire")
 }

@@ -17,7 +17,7 @@ From an extracted standalone archive (or from `desktop/` after building):
 ./run --status   # check adb device authorization without starting camera
 ```
 
-### Virtual Webcam (Google Meet / Zoom)
+### Virtual Camera & Microphone (All Apps & Browsers)
 
 Load `v4l2loopback` once:
 
@@ -25,7 +25,7 @@ Load `v4l2loopback` once:
 sudo modprobe v4l2loopback video_nr=2 card_label="PhoneCam" exclusive_caps=1
 ```
 
-In PhoneCam, set **Webcam** to **Meet / Zoom**, keep **Rotate** at **0°**, and start **Preview** (or **Record**). Reload the browser tab and pick **PhoneCam** (video only; choose your microphone separately).
+While PhoneCam is running, **PhoneCam** (V4L2 `YUYV` on `/dev/video2`, plus PipeWire `Video/Source` when `gst-launch-1.0` `pipewiresink` is installed) and **PhoneCam Mic** (`Audio/Source`, 48 kHz mono) stay available by default across browsers and desktop apps (Isocast, OBS, Google Meet, Zoom, Discord, etc.). Start **Preview** or **Record** to send live video and phone audio. Toggle **Webcam** to **Off** anytime to release the virtual camera.
 
 To persist across reboots:
 

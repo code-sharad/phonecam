@@ -10,7 +10,7 @@ BLOOD_CACHE="${BLOOD_CACHE:-$HOME/.cache/blood}"
 
 export PATH="$BLOOD_HOME/$BLOOD_VERSION:$PATH"
 if [[ -z ${PHONECAM_IN_BUILD:-} ]]; then
-    python3 -B -m unittest test_capture test_companion
+    python3 -B -m unittest test_capture test_companion test_virtual_devices
 fi
 
 # Blood expects native headers under system prefixes. When wgpu headers are not

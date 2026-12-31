@@ -3,9 +3,11 @@ package main
 import (
 	"bytes"
 	"encoding/binary"
+	"encoding/json"
 	"fmt"
 	"io"
 	"math"
+	"net"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -69,6 +71,37 @@ func validV4L2Device(dev string) bool {
 	return true
 }
 
+func validVdevDir(dir string) bool {
+	if !strings.HasPrefix(dir, "/dev/shm/phonecam-vdev-") || len(dir) <= len("/dev/shm/phonecam-vdev-") {
+		return false
+	}
+	for i := len("/dev/shm/phonecam-vdev-"); i < len(dir); i++ {
+		c := dir[i]
+		if !((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '-' || c == '_') {
+			return false
+		}
+	}
+	return true
+}
+
+func loadVdevMeta(dir string) (int, int) {
+	raw, err := os.ReadFile(filepath.Join(dir, "meta.json"))
+	if err != nil {
+		return 1920, 1080
+	}
+	var m struct {
+		Width  int `json:"width"`
+		Height int `json:"height"`
+	}
+	if err := json.Unmarshal(raw, &m); err != nil {
+		return 1920, 1080
+	}
+	if m.Width >= 160 && m.Width <= 3840 && m.Height >= 120 && m.Height <= 2160 && m.Width%2 == 0 && m.Height%2 == 0 {
+		return m.Width, m.Height
+	}
+	return 1920, 1080
+}
+
 func buildV4L2FFmpegArgs(codec, hwaccel string, width, height int, v4l2Dev string) []string {
 	if codec != "hevc" {
 		codec = "h264"
@@ -90,9 +123,122 @@ func buildV4L2FFmpegArgs(codec, hwaccel string, width, height int, v4l2Dev strin
 		"-f", codec, "-i", "pipe:0",
 		"-vf", scaleFilter,
 		"-fps_mode", "passthrough",
-		"-f", "v4l2", "-pix_fmt", "yuv420p", v4l2Dev,
+		"-f", "v4l2", "-pix_fmt", "yuyv422", v4l2Dev,
 	)
 	return args
+}
+
+func buildVcamSockFFmpegArgs(codec, hwaccel string, dstW, dstH int) []string {
+	if codec != "hevc" {
+		codec = "h264"
+	}
+	vf := fmt.Sprintf("scale=%d:%d:force_original_aspect_ratio=decrease:flags=fast_bilinear,pad=%d:%d:(ow-iw)/2:(oh-ih)/2:color=0x111110", dstW, dstH, dstW, dstH)
+	args := []string{
+		"-nostdin", "-loglevel", "error",
+		"-flags", "low_delay",
+		"-probesize", "32768",
+		"-analyzeduration", "0",
+		"-avioflags", "direct",
+	}
+	if hwaccel == "vaapi" {
+		args = append(args, "-hwaccel", "vaapi", "-hwaccel_device", "/dev/dri/renderD128")
+	} else {
+		args = append(args, "-threads", "2")
+	}
+	args = append(args,
+		"-f", codec, "-i", "pipe:0",
+		"-vf", vf,
+		"-fps_mode", "passthrough",
+		"-flush_packets", "1",
+		"-f", "rawvideo", "-pix_fmt", "yuyv422", "pipe:1",
+	)
+	return args
+}
+
+type unixSockWriter struct {
+	path   string
+	ch     chan []byte
+	done   chan struct{}
+	mu     sync.Mutex
+	closed bool
+}
+
+func newUnixSockWriter(path string, cap int) *unixSockWriter {
+	w := &unixSockWriter{
+		path: path,
+		ch:   make(chan []byte, cap),
+		done: make(chan struct{}),
+	}
+	go w.run()
+	return w
+}
+
+func (w *unixSockWriter) send(data []byte) {
+	if w == nil || len(data) == 0 {
+		return
+	}
+	w.mu.Lock()
+	if w.closed {
+		w.mu.Unlock()
+		return
+	}
+	cp := make([]byte, len(data))
+	copy(cp, data)
+	select {
+	case w.ch <- cp:
+	default:
+		select {
+		case <-w.ch:
+		default:
+		}
+		select {
+		case w.ch <- cp:
+		default:
+		}
+	}
+	w.mu.Unlock()
+}
+
+func (w *unixSockWriter) run() {
+	defer close(w.done)
+	var conn net.Conn
+	defer func() {
+		if conn != nil {
+			_ = conn.Close()
+		}
+	}()
+	for data := range w.ch {
+		if conn == nil {
+			c, err := net.DialTimeout("unix", w.path, 300*time.Millisecond)
+			if err != nil {
+				continue
+			}
+			conn = c
+		}
+		_ = conn.SetWriteDeadline(time.Now().Add(500 * time.Millisecond))
+		if _, err := conn.Write(data); err != nil {
+			_ = conn.Close()
+			conn = nil
+		}
+	}
+}
+
+func (w *unixSockWriter) close() {
+	if w == nil {
+		return
+	}
+	w.mu.Lock()
+	if w.closed {
+		w.mu.Unlock()
+		return
+	}
+	w.closed = true
+	close(w.ch)
+	w.mu.Unlock()
+	select {
+	case <-w.done:
+	case <-time.After(1 * time.Second):
+	}
 }
 
 func buildPreviewFFmpegArgs(codec, hwaccel string, width, height int) []string {
@@ -174,9 +320,13 @@ type videoPreviewPipe struct {
 	stdout                 io.ReadCloser
 	vcamCmd                *exec.Cmd
 	vcamStdin              io.WriteCloser
+	vcamStdout             io.ReadCloser
+	vcamSock               *unixSockWriter
+	vcamFrameBytes         int
 	done                   chan struct{}
 	writerDone             chan struct{}
 	vcamDone               chan struct{}
+	vcamReaderDone         chan struct{}
 	mu                     sync.Mutex
 	closed                 bool
 	waitingForKeyframe     bool
@@ -228,6 +378,58 @@ func (p *videoPreviewPipe) attachV4L2(codec, useHW string, width, height int, v4
 	go p.runVcamWriter()
 }
 
+func (p *videoPreviewPipe) attachVcamSock(codec, useHW, vdevDir string) {
+	if vdevDir == "" || !validVdevDir(vdevDir) {
+		return
+	}
+	dstW, dstH := loadVdevMeta(vdevDir)
+	cmd := exec.Command("ffmpeg", buildVcamSockFFmpegArgs(codec, useHW, dstW, dstH)...)
+	stdin, err := cmd.StdinPipe()
+	if err != nil {
+		return
+	}
+	stdout, err := cmd.StdoutPipe()
+	if err != nil {
+		_ = stdin.Close()
+		return
+	}
+	if err := cmd.Start(); err != nil {
+		_ = stdin.Close()
+		_ = stdout.Close()
+		p.vcamFailed.Store(true)
+		p.reportError("vcam", "Unable to start virtual camera feed: "+err.Error())
+		return
+	}
+	p.vcamCmd = cmd
+	p.vcamStdin = stdin
+	p.vcamStdout = stdout
+	p.vcamFrameBytes = dstW * dstH * 2
+	p.vcamSock = newUnixSockWriter(filepath.Join(vdevDir, "video.sock"), 2)
+	p.vcamCh = make(chan []byte, 8)
+	p.vcamDone = make(chan struct{})
+	p.vcamReaderDone = make(chan struct{})
+	go p.runVcamWriter()
+	go p.runVcamSockReader()
+}
+
+func (p *videoPreviewPipe) runVcamSockReader() {
+	defer close(p.vcamReaderDone)
+	defer func() {
+		if p.vcamStdout != nil {
+			_ = p.vcamStdout.Close()
+		}
+	}()
+	buf := make([]byte, p.vcamFrameBytes)
+	for {
+		if _, err := io.ReadFull(p.vcamStdout, buf); err != nil {
+			return
+		}
+		if p.vcamSock != nil {
+			p.vcamSock.send(buf)
+		}
+	}
+}
+
 func startVideoPreviewPipe(
 	codec string,
 	view string,
@@ -236,11 +438,15 @@ func startVideoPreviewPipe(
 	sessionDir string,
 	hwaccel string,
 	v4l2Dev string,
+	vdevDir string,
 	onNeedKeyframe func(),
 	onError func(component, message string),
 ) (*videoPreviewPipe, error) {
 	if v4l2Dev != "" && !validV4L2Device(v4l2Dev) {
 		return nil, fmt.Errorf("invalid v4l2 device: %s", v4l2Dev)
+	}
+	if vdevDir != "" && !validVdevDir(vdevDir) {
+		return nil, fmt.Errorf("invalid vdev dir: %s", vdevDir)
 	}
 	useHW := "none"
 	if hwaccel == "vaapi" && probeVAAPI() {
@@ -272,7 +478,11 @@ func startVideoPreviewPipe(
 		}
 		close(p.done)
 		go p.runWriter()
-		p.attachV4L2(codec, useHW, width, height, v4l2Dev)
+		if vdevDir != "" {
+			p.attachVcamSock(codec, useHW, vdevDir)
+		} else {
+			p.attachV4L2(codec, useHW, width, height, v4l2Dev)
+		}
 		return p, nil
 	}
 
@@ -330,7 +540,9 @@ func startVideoPreviewPipe(
 	}
 	go p.runWriter()
 	go p.runReader()
-	p.attachV4L2(codec, useHW, width, height, v4l2Dev)
+	if vdevDir == "" {
+		p.attachV4L2(codec, useHW, width, height, v4l2Dev)
+	}
 	return p, nil
 }
 
@@ -478,6 +690,15 @@ func (p *videoPreviewPipe) close() {
 			<-vWait
 		}
 	}
+	if p.vcamReaderDone != nil {
+		select {
+		case <-p.vcamReaderDone:
+		case <-time.After(1 * time.Second):
+		}
+	}
+	if p.vcamSock != nil {
+		p.vcamSock.close()
+	}
 	// Allow ffmpeg to drain/flush decoded preview frames on EOF before interrupting.
 	select {
 	case <-p.done:
@@ -513,6 +734,7 @@ type audioMonitorPipe struct {
 	stdout     io.ReadCloser
 	pacatCmd   *exec.Cmd
 	pacatStdin io.WriteCloser
+	vmicSock   *unixSockWriter
 	done       chan struct{}
 	writerDone chan struct{}
 	mu         sync.Mutex
@@ -520,8 +742,8 @@ type audioMonitorPipe struct {
 	sessionDir string
 }
 
-func startAudioMonitorPipe(sessionDir string, listen bool) (*audioMonitorPipe, error) {
-	if sessionDir == "" && !listen {
+func startAudioMonitorPipe(sessionDir string, listen bool, vdevDir string) (*audioMonitorPipe, error) {
+	if sessionDir == "" && !listen && vdevDir == "" {
 		return nil, nil
 	}
 	var pacatCmd *exec.Cmd
@@ -579,6 +801,10 @@ func startAudioMonitorPipe(sessionDir string, listen bool) (*audioMonitorPipe, e
 		return nil, err
 	}
 
+	var vmicSock *unixSockWriter
+	if vdevDir != "" && validVdevDir(vdevDir) {
+		vmicSock = newUnixSockWriter(filepath.Join(vdevDir, "audio.sock"), 12)
+	}
 	p := &audioMonitorPipe{
 		ch:         make(chan []byte, 64),
 		cmd:        cmd,
@@ -586,6 +812,7 @@ func startAudioMonitorPipe(sessionDir string, listen bool) (*audioMonitorPipe, e
 		stdout:     stdout,
 		pacatCmd:   pacatCmd,
 		pacatStdin: pacatStdin,
+		vmicSock:   vmicSock,
 		done:       make(chan struct{}),
 		writerDone: make(chan struct{}),
 		sessionDir: sessionDir,
@@ -650,6 +877,9 @@ func (p *audioMonitorPipe) runReader() {
 			if p.pacatStdin != nil {
 				_, _ = p.pacatStdin.Write(buf[:usable])
 			}
+			if p.vmicSock != nil && usable > 0 {
+				p.vmicSock.send(buf[:usable])
+			}
 		}
 		if err != nil {
 			return
@@ -700,6 +930,9 @@ func (p *audioMonitorPipe) close() {
 	if p.pacatCmd != nil && p.pacatCmd.Process != nil {
 		_ = p.pacatCmd.Process.Kill()
 		_ = p.pacatCmd.Wait()
+	}
+	if p.vmicSock != nil {
+		p.vmicSock.close()
 	}
 }
 

@@ -39,6 +39,7 @@ type config struct {
 	h264Out         string
 	opusOut         string
 	v4l2Dev         string
+	vdevDir         string
 	hwaccel         string
 	gatherTimeoutMs int
 	icePortMin      int
@@ -338,10 +339,10 @@ func runReceiver(cfg config, stdin io.Reader, out *emitter, sigCh <-chan os.Sign
 	var videoClock, audioClock trackClock
 	var videoTicks atomic.Int64
 
-	needAudioMonitor := cfg.audio && (cfg.mode == "record" || cfg.monitor == "meter" || cfg.monitor == "listen")
+	needAudioMonitor := cfg.audio && (cfg.mode == "record" || cfg.monitor == "meter" || cfg.monitor == "listen" || cfg.vdevDir != "")
 	if needAudioMonitor {
 		listen := cfg.mode == "preview" && cfg.monitor == "listen"
-		ap, err := startAudioMonitorPipe(cfg.sessionDir, listen)
+		ap, err := startAudioMonitorPipe(cfg.sessionDir, listen, cfg.vdevDir)
 		if err != nil {
 			if previewPipe != nil {
 				previewPipe.close()
@@ -439,7 +440,7 @@ func runReceiver(cfg config, stdin io.Reader, out *emitter, sigCh <-chan os.Sign
 			// Start preview/vcam decoder lazily with the actual negotiated codec (hevc or h264).
 			if (cfg.view == "embedded" && (cfg.sessionDir != "" || cfg.v4l2Dev != "")) || cfg.view == "separate" {
 				pp, ppErr := startVideoPreviewPipe(
-					activeCodec, cfg.view, cfg.mode, cfg.width, cfg.height, cfg.sessionDir, cfg.hwaccel, cfg.v4l2Dev,
+					activeCodec, cfg.view, cfg.mode, cfg.width, cfg.height, cfg.sessionDir, cfg.hwaccel, cfg.v4l2Dev, cfg.vdevDir,
 					func() { sendPLI(ssrc) },
 					func(component, message string) {
 						out.send(map[string]any{"type": "warn", "component": component, "message": message})
@@ -850,6 +851,7 @@ func main() {
 	flag.StringVar(&cfg.h264Out, "h264-out", "", "video output (.ts for timestamped MPEG-TS, otherwise raw Annex B)")
 	flag.StringVar(&cfg.opusOut, "opus-out", "", "path to write Ogg Opus stream")
 	flag.StringVar(&cfg.v4l2Dev, "v4l2-dev", "", "optional v4l2loopback device path (e.g. /dev/video2)")
+	flag.StringVar(&cfg.vdevDir, "vdev-dir", "", "optional virtual devices hub dir")
 	flag.StringVar(&cfg.hwaccel, "hwaccel", "auto", "auto, vaapi, or none")
 	flag.IntVar(&cfg.gatherTimeoutMs, "gather-timeout-ms", 2000, "ICE gather timeout ms")
 	flag.IntVar(&cfg.icePortMin, "ice-port-min", 0, "optional min UDP port")

@@ -146,7 +146,7 @@ install_deps() {
     info "Installing runtime dependencies via $pm..."
     case "$pm" in
         pacman)
-            local pkgs=(python ffmpeg sdl3 libpulse openssl iproute2 avahi qrencode xdg-utils)
+            local pkgs=(python ffmpeg sdl3 libpulse pipewire gst-plugin-pipewire openssl iproute2 avahi qrencode xdg-utils)
             if (( ! SKIP_VCAM )); then
                 pkgs+=(v4l2loopback-dkms)
                 install_arch_kernel_headers
@@ -156,6 +156,11 @@ install_deps() {
         apt)
             $SUDO apt-get update
             local pkgs=(python3 ffmpeg pulseaudio-utils openssl iproute2 avahi-utils qrencode xdg-utils)
+            for opt_pkg in pipewire-bin gstreamer1.0-pipewire gstreamer1.0-tools gstreamer1.0-plugins-good; do
+                if apt-cache show "$opt_pkg" >/dev/null 2>&1; then
+                    pkgs+=("$opt_pkg")
+                fi
+            done
             if apt-cache show libsdl3-0 >/dev/null 2>&1; then
                 pkgs+=(libsdl3-0)
             else
@@ -171,6 +176,7 @@ install_deps() {
                         warn "Full apt install failed (possibly kernel headers/v4l2loopback). Retrying core dependencies..."
                         local core=(python3 ffmpeg pulseaudio-utils openssl iproute2 avahi-utils qrencode xdg-utils)
                         apt-cache show libsdl3-0 >/dev/null 2>&1 && core+=(libsdl3-0)
+                        apt-cache show pipewire-bin >/dev/null 2>&1 && core+=(pipewire-bin)
                         $SUDO env DEBIAN_FRONTEND=noninteractive apt-get install -y "${core[@]}"
                     else
                         return 1
@@ -178,7 +184,7 @@ install_deps() {
                 }
             ;;
         dnf)
-            local pkgs=(python3 SDL3 pulseaudio-utils openssl iproute avahi-tools qrencode xdg-utils)
+            local pkgs=(python3 SDL3 pulseaudio-utils pipewire-utils pipewire-gstreamer gstreamer1-plugins-good openssl iproute avahi-tools qrencode xdg-utils)
             if dnf info ffmpeg >/dev/null 2>&1; then
                 pkgs+=(ffmpeg)
             else
@@ -193,32 +199,65 @@ install_deps() {
             ;;
         *)
             warn "Unsupported package manager. Install these runtime packages manually:"
-            warn "  python3, ffmpeg, sdl3, pulseaudio tools (pactl/parec/pacat), openssl, iproute2, avahi-utils, qrencode, xdg-utils, v4l2loopback"
+            warn "  python3, ffmpeg, sdl3, pipewire (pw-cat), gstreamer pipewire plugin (optional), pulseaudio tools (pactl/parec/pacat), openssl, iproute2, avahi-utils, qrencode, xdg-utils, v4l2loopback"
             ;;
     esac
 }
 
+find_existing_phonecam_vcam() {
+    local entry name
+    for entry in /sys/devices/virtual/video4linux/video*; do
+        [[ -f "$entry/name" ]] || continue
+        name="$(cat "$entry/name" 2>/dev/null || true)"
+        if [[ "$name" == "PhoneCam" ]]; then
+            basename "$entry" | sed 's/^video//'
+            return 0
+        fi
+    done
+    return 1
+}
+
+pick_free_video_nr() {
+    local nr
+    for nr in $(seq 2 15); do
+        if [[ ! -e "/dev/video${nr}" && ! -e "/sys/class/video4linux/video${nr}" ]]; then
+            echo "$nr"
+            return 0
+        fi
+    done
+    echo 2
+}
+
 configure_vcam() {
-    info "Configuring v4l2loopback virtual webcam (Google Meet / Zoom)..."
+    info "Configuring v4l2loopback virtual webcam (all apps & browsers)..."
     local mod_load="/etc/modules-load.d/v4l2loopback.conf"
     local mod_opt="/etc/modprobe.d/v4l2loopback.conf"
-    local opt_line='options v4l2loopback video_nr=2 card_label="PhoneCam" exclusive_caps=1'
+    local video_nr=""
 
+    if video_nr="$(find_existing_phonecam_vcam)"; then
+        local opt_line="options v4l2loopback video_nr=${video_nr} card_label=\"PhoneCam\" exclusive_caps=1"
+        $SUDO install -d /etc/modules-load.d /etc/modprobe.d
+        printf 'v4l2loopback\n' | $SUDO tee "$mod_load" >/dev/null
+        printf '%s\n' "$opt_line" | $SUDO tee "$mod_opt" >/dev/null
+        info "Virtual camera device /dev/video${video_nr} (PhoneCam) is already active."
+        return 0
+    fi
+
+    video_nr="$(pick_free_video_nr)"
+    local opt_line="options v4l2loopback video_nr=${video_nr} card_label=\"PhoneCam\" exclusive_caps=1"
     $SUDO install -d /etc/modules-load.d /etc/modprobe.d
     printf 'v4l2loopback\n' | $SUDO tee "$mod_load" >/dev/null
     printf '%s\n' "$opt_line" | $SUDO tee "$mod_opt" >/dev/null
 
-    if [[ -f /sys/devices/virtual/video4linux/video2/name ]] \
-        && [[ "$(cat /sys/devices/virtual/video4linux/video2/name 2>/dev/null)" == "PhoneCam" ]]; then
-        info "Virtual camera device /dev/video2 (PhoneCam) is already active."
-        return 0
-    fi
-
-    if $SUDO modprobe v4l2loopback video_nr=2 card_label="PhoneCam" exclusive_caps=1; then
-        info "Virtual webcam ready at /dev/video2 (card label: PhoneCam)."
+    if $SUDO modprobe v4l2loopback video_nr="$video_nr" card_label="PhoneCam" exclusive_caps=1; then
+        info "Virtual webcam ready at /dev/video${video_nr} (card label: PhoneCam)."
     else
         warn "Could not load v4l2loopback right now."
-        warn "If you have Secure Boot enabled, sign the module or disable Secure Boot; otherwise reboot after kernel headers finish installing."
+        if command -v mokutil >/dev/null 2>&1 && mokutil --sb-state 2>/dev/null | grep -qi "SecureBoot enabled"; then
+            warn "Secure Boot is ENABLED. Enroll your DKMS MOK key or sign v4l2loopback before rebooting."
+        else
+            warn "If Secure Boot is enabled, sign the module or disable Secure Boot; otherwise reboot after kernel headers finish installing."
+        fi
     fi
 }
 
@@ -290,8 +329,8 @@ Next steps:
        (or via USB: adb install -r "$INSTALL_DIR/android/phonecam-companion-debug.apk")
   2. Open PhoneCam Companion on the phone -> Start listening -> Pair laptop.
   3. Launch PhoneCam on Linux -> Connect -> Companion -> Show QR code and scan it.
-  4. For Google Meet / Zoom: set Webcam to 'Meet / Zoom', keep Rotate at 0 deg,
-     start Preview, reload the browser tab, and select 'PhoneCam'.
+  4. Virtual webcam (PhoneCam) and virtual microphone (PhoneCam Mic) are enabled
+     by default while PhoneCam is running—refresh your browser or app to pick them.
 
 Update:    re-run the same curl command.
 Uninstall: curl -fsSL https://raw.githubusercontent.com/$REPO/main/install.sh | bash -s -- --uninstall

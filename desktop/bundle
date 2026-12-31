@@ -31,11 +31,14 @@ app="$stage/PhoneCam"
 }
 
 mkdir -p "$app"/{lib,native,ui,tools,docs}
-cp run capture.py companion.py add-launcher README.md "$app/"
+cp run capture.py companion.py virtual_devices.py add-launcher README.md "$app/"
 cp "$repo_root/LICENSE" "$repo_root/NOTICE" "$app/"
 cp "$repo_root/docs/companion-protocol.md" "$app/docs/"
 cp ui/phonecam "$app/ui/"
-if [[ -f "$repo_root/android/app/build/outputs/apk/debug/app-debug.apk" ]]; then
+if [[ -f "$repo_root/android/app/build/outputs/apk/release/app-release.apk" ]]; then
+    mkdir -p "$app/android"
+    cp "$repo_root/android/app/build/outputs/apk/release/app-release.apk" "$app/android/phonecam-companion.apk"
+elif [[ -f "$repo_root/android/app/build/outputs/apk/debug/app-debug.apk" ]]; then
     mkdir -p "$app/android"
     cp "$repo_root/android/app/build/outputs/apk/debug/app-debug.apk" "$app/android/phonecam-companion-debug.apk"
 fi

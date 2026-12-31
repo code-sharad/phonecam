@@ -134,7 +134,14 @@ func TestV4L2ArgsValidation(t *testing.T) {
 		}
 	}
 	vcamArgs := buildV4L2FFmpegArgs("hevc", "none", 1920, 1080, "/dev/video2")
-	if len(vcamArgs) < 5 || vcamArgs[len(vcamArgs)-1] != "/dev/video2" || vcamArgs[len(vcamArgs)-4] != "v4l2" || vcamArgs[len(vcamArgs)-2] != "yuv420p" {
+	if len(vcamArgs) < 5 || vcamArgs[len(vcamArgs)-1] != "/dev/video2" || vcamArgs[len(vcamArgs)-4] != "v4l2" || vcamArgs[len(vcamArgs)-2] != "yuyv422" {
 		t.Fatalf("unexpected v4l2 args: %v", vcamArgs)
+	}
+	if !validVdevDir("/dev/shm/phonecam-vdev-abc123") || validVdevDir("/tmp/bad") || validVdevDir("/dev/shm/phonecam-vdev-../x") {
+		t.Fatalf("unexpected validVdevDir validation result")
+	}
+	sockArgs := buildVcamSockFFmpegArgs("hevc", "none", 1920, 1080)
+	if len(sockArgs) < 3 || sockArgs[len(sockArgs)-1] != "pipe:1" || sockArgs[len(sockArgs)-2] != "yuyv422" {
+		t.Fatalf("unexpected vcam sock args: %v", sockArgs)
 	}
 }

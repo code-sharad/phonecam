@@ -1286,8 +1286,25 @@ def valid_v4l2_device(path):
     return isinstance(path, str) and bool(re.fullmatch(r"/dev/video[0-9]+", path))
 
 
+def valid_vdev_dir(path):
+    return isinstance(path, str) and bool(re.fullmatch(r"/dev/shm/phonecam-vdev-[A-Za-z0-9_-]+", path))
+
+
+def load_vdev_meta(vdev_dir):
+    """Return (width, height) from virtual_devices.py meta.json, falling back to 1920x1080."""
+    try:
+        meta = json.loads((Path(vdev_dir) / "meta.json").read_text(encoding="utf-8"))
+        w = int(meta.get("width", 1920))
+        h = int(meta.get("height", 1080))
+        if 160 <= w <= 3840 and 120 <= h <= 2160 and w % 2 == 0 and h % 2 == 0:
+            return w, h
+    except (OSError, ValueError, TypeError):
+        pass
+    return 1920, 1080
+
+
 def build_v4l2_ffmpeg_cmd(codec="h264", width=0, height=0, v4l2_device=""):
-    """Build low-latency ffmpeg command writing decoded YUV420P into v4l2loopback."""
+    """Build low-latency ffmpeg command writing decoded YUYV422 into v4l2loopback."""
     if not valid_v4l2_device(v4l2_device):
         raise CompanionError("Invalid virtual camera device.")
     fmt = "hevc" if codec == "hevc" else "h264"
@@ -1302,8 +1319,103 @@ def build_v4l2_ffmpeg_cmd(codec="h264", width=0, height=0, v4l2_device=""):
     ]
     if width > 0 and height > 0:
         cmd += ["-vf", f"scale={width}:{height}:flags=fast_bilinear"]
-    cmd += ["-fps_mode", "passthrough", "-f", "v4l2", "-pix_fmt", "yuv420p", v4l2_device]
+    cmd += ["-fps_mode", "passthrough", "-f", "v4l2", "-pix_fmt", "yuyv422", v4l2_device]
     return cmd
+
+
+def build_vcam_sock_ffmpeg_cmd(codec="h264", dst_w=1920, dst_h=1080):
+    """Build low-latency ffmpeg command writing padded YUYV422 frames to pipe:1."""
+    fmt = "hevc" if codec == "hevc" else "h264"
+    vf = (
+        f"scale={dst_w}:{dst_h}:force_original_aspect_ratio=decrease:flags=fast_bilinear,"
+        f"pad={dst_w}:{dst_h}:(ow-iw)/2:(oh-ih)/2:color=0x111110"
+    )
+    return [
+        "ffmpeg", "-nostdin", "-loglevel", "error",
+        "-flags", "low_delay",
+        "-probesize", "32768",
+        "-analyzeduration", "0",
+        "-avioflags", "direct",
+        "-threads", "2",
+        "-f", fmt, "-i", "pipe:0",
+        "-vf", vf,
+        "-fps_mode", "passthrough",
+        "-flush_packets", "1",
+        "-f", "rawvideo", "-pix_fmt", "yuyv422", "pipe:1",
+    ]
+
+
+class _VdevSocketFeeder:
+    """Best-effort async Unix-socket writer for PhoneCam's virtual devices hub."""
+
+    def __init__(self, sock_path, maxsize=12):
+        self._sock_path = str(sock_path)
+        self._q = queue.Queue(maxsize=maxsize)
+        self._closed = False
+        self._sock = None
+        self._thread = threading.Thread(target=self._run, daemon=True)
+        self._thread.start()
+
+    def put(self, data):
+        if self._closed or not data:
+            return
+        try:
+            self._q.put_nowait(data)
+        except queue.Full:
+            try:
+                self._q.get_nowait()
+            except queue.Empty:
+                pass
+            try:
+                self._q.put_nowait(data)
+            except queue.Full:
+                pass
+
+    def _connect(self):
+        if self._sock is not None:
+            return self._sock
+        try:
+            s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+            s.settimeout(0.5)
+            s.connect(self._sock_path)
+            self._sock = s
+            return s
+        except OSError:
+            return None
+
+    def _drop_sock(self):
+        if self._sock is not None:
+            try:
+                self._sock.close()
+            except OSError:
+                pass
+            self._sock = None
+
+    def _run(self):
+        while not self._closed:
+            try:
+                item = self._q.get(timeout=0.1)
+            except queue.Empty:
+                continue
+            if item is None:
+                break
+            sock = self._connect()
+            if sock is None:
+                continue
+            try:
+                sock.sendall(item)
+            except OSError:
+                self._drop_sock()
+        self._drop_sock()
+
+    def close(self, timeout=1.0):
+        self._closed = True
+        try:
+            self._q.put_nowait(None)
+        except queue.Full:
+            pass
+        self._thread.join(timeout=timeout)
+        self._drop_sock()
 
 
 def build_preview_ffmpeg_cmd(codec="h264", width=0, height=0):
@@ -1901,7 +2013,7 @@ def _preview_reader(stdout, frame_bytes, session_dir, stop_flag, max_fps=30.0):
             pass
 
 
-def _audio_reader(stdout, session_dir, peak_state, player_feeder, stop_flag):
+def _audio_reader(stdout, session_dir, peak_state, player_feeder, stop_flag, vmic_feeder=None):
     chunk_size = 6144  # 64 ms at 48 kHz mono s16le
     last_publish = 0.0
     pending_peak = 0
@@ -1924,6 +2036,29 @@ def _audio_reader(stdout, session_dir, peak_state, player_feeder, stop_flag):
                 last_publish = now
             if player_feeder is not None:
                 player_feeder.put(data)
+            if vmic_feeder is not None:
+                vmic_feeder.put(data[:usable] if usable > 0 else b"")
+    finally:
+        try:
+            stdout.close()
+        except OSError:
+            pass
+
+
+def _yuyv_sock_reader(stdout, frame_bytes, sock_feeder, stop_flag):
+    buf = bytearray(frame_bytes)
+    view = memoryview(buf)
+    try:
+        while not stop_flag.is_set():
+            got = 0
+            while got < frame_bytes:
+                chunk = stdout.read(frame_bytes - got)
+                if not chunk:
+                    return
+                end = got + len(chunk)
+                view[got:end] = chunk
+                got = end
+            sock_feeder.put(bytes(buf))
     finally:
         try:
             stdout.close()
@@ -2185,6 +2320,7 @@ def _run_webrtc_session(
     opus_path=None,
     wav_path=None,
     v4l2_device="",
+    vdev_dir="",
     phone_supports_controls=True,
     auto_rotate=False,
 ):
@@ -2218,10 +2354,14 @@ def _run_webrtc_session(
         cmd += ["--h264-out", str(h264_path)]
     if opus_path is not None:
         cmd += ["--opus-out", str(opus_path)]
-    if v4l2_device:
+    if v4l2_device and not vdev_dir:
         if not valid_v4l2_device(v4l2_device):
             raise CompanionError("Invalid virtual camera device.")
         cmd += ["--v4l2-dev", v4l2_device]
+    if vdev_dir:
+        if not valid_vdev_dir(vdev_dir):
+            raise CompanionError("Invalid virtual device directory.")
+        cmd += ["--vdev-dir", vdev_dir]
 
     proc = None
     laptop_proc = None
@@ -2744,6 +2884,7 @@ def run_session(
     preconnected=None,
     persist_ip=True,
     v4l2_device="",
+    vdev_dir="",
     auto_rotate=False,
 ):
     """Run a preview, record, or phone mic test session over mTLS."""
@@ -2756,14 +2897,16 @@ def run_session(
         raise CompanionError("Invalid transport override.")
     if v4l2_device and not valid_v4l2_device(v4l2_device):
         raise CompanionError("Invalid virtual camera device.")
+    if vdev_dir and not valid_vdev_dir(vdev_dir):
+        raise CompanionError("Invalid virtual device directory.")
 
     emit = on_report if on_report is not None else _default_report
     active_store = store if store is not None else PairedStore(tls_dir)
-    send_audio = (mic == "phone") and (mode != "preview" or monitor != "off")
+    send_audio = (mic == "phone") and (mode != "preview" or monitor != "off" or bool(vdev_dir))
     if mode == "test" and mic == "laptop":
         raise CompanionError("Use capture.py for laptop microphone testing.")
 
-    if mode != "preview" or monitor != "off":
+    if mode != "preview" or monitor != "off" or (bool(vdev_dir) and mic == "phone"):
         if not shutil.which("ffmpeg"):
             raise CompanionError("Install ffmpeg before streaming.")
     if mode == "preview" and view == "embedded" and not shutil.which("ffmpeg"):
@@ -2831,11 +2974,14 @@ def run_session(
     video_reader = None
     vcam_proc = None
     vcam_feeder = None
+    vcam_sock_feeder = None
+    vcam_sock_reader = None
     audio_proc = None
     audio_feeder = None
     audio_reader = None
     player_proc = None
     player_feeder = None
+    vmic_feeder = None
     bg_stop = threading.Event()
     peak_state = {"value": 0}
     video_frames = 0
@@ -2901,7 +3047,8 @@ def run_session(
                 h264_path=ts_path if mode == "record" else None,
                 opus_path=opus_path,
                 wav_path=wav_path,
-                v4l2_device=v4l2_device,
+                v4l2_device="" if vdev_dir else v4l2_device,
+                vdev_dir=vdev_dir,
                 phone_supports_controls=phone_supports_controls,
                 auto_rotate=auto_rotate,
             )
@@ -3180,7 +3327,30 @@ def run_session(
             video_feeder = _PreviewVideoFeeder(video_proc.stdin, maxsize=3,
                                                on_drop=_req_keyframe_throttled,
                                                codec=active_codec)
-        if mode != "test" and v4l2_device:
+        if mode != "test" and vdev_dir and view == "separate":
+            try:
+                dst_w, dst_h = load_vdev_meta(vdev_dir)
+                vcam_sock_feeder = _VdevSocketFeeder(Path(vdev_dir) / "video.sock", maxsize=2)
+                vcam_proc = sp.Popen(
+                    build_vcam_sock_ffmpeg_cmd(codec=active_codec, dst_w=dst_w, dst_h=dst_h),
+                    stdin=sp.PIPE, stdout=sp.PIPE, stderr=sp.DEVNULL, bufsize=0,
+                )
+                vcam_feeder = _PreviewVideoFeeder(vcam_proc.stdin, maxsize=3,
+                                                  on_drop=_req_keyframe_throttled,
+                                                  codec=active_codec)
+                vcam_sock_reader = threading.Thread(
+                    target=_yuyv_sock_reader,
+                    args=(vcam_proc.stdout, dst_w * dst_h * 2, vcam_sock_feeder, bg_stop),
+                    daemon=True,
+                )
+                vcam_sock_reader.start()
+            except OSError:
+                vcam_proc = None
+                vcam_feeder = None
+                if vcam_sock_feeder is not None:
+                    vcam_sock_feeder.close(timeout=0.5)
+                    vcam_sock_feeder = None
+        elif mode != "test" and v4l2_device and not vdev_dir:
             try:
                 vcam_proc = sp.Popen(
                     build_v4l2_ffmpeg_cmd(
@@ -3196,7 +3366,8 @@ def run_session(
                 vcam_feeder = None
 
         metering = mode in ("test", "record") or monitor != "off"
-        need_audio_decode = send_audio and (metering or (mode == "preview" and monitor == "listen"))
+        need_vmic = bool(vdev_dir) and send_audio and mode != "test"
+        need_audio_decode = send_audio and (metering or need_vmic or (mode == "preview" and monitor == "listen"))
         if need_audio_decode:
             if mode == "preview" and monitor == "listen":
                 player_proc = sp.Popen(
@@ -3204,6 +3375,8 @@ def run_session(
                     stdin=sp.PIPE, stdout=sp.DEVNULL, stderr=sp.DEVNULL,
                 )
                 player_feeder = _PipeFeeder(player_proc.stdin, maxsize=64, drop_on_full=True)
+            if need_vmic:
+                vmic_feeder = _VdevSocketFeeder(Path(vdev_dir) / "audio.sock", maxsize=12)
             audio_proc = sp.Popen(
                 build_audio_decode_cmd(),
                 stdin=sp.PIPE, stdout=sp.PIPE, stderr=sp.DEVNULL, bufsize=0,
@@ -3211,7 +3384,7 @@ def run_session(
             audio_feeder = _PipeFeeder(audio_proc.stdin, maxsize=64, drop_on_full=(mode != "test"))
             audio_reader = threading.Thread(
                 target=_audio_reader,
-                args=(audio_proc.stdout, session_dir, peak_state, player_feeder, bg_stop),
+                args=(audio_proc.stdout, session_dir, peak_state, player_feeder, bg_stop, vmic_feeder),
                 daemon=True,
             )
             audio_reader.start()
@@ -3519,12 +3692,18 @@ def run_session(
             vcam_feeder.close(timeout=2.0)
         if vcam_proc is not None:
             _stop_proc(vcam_proc, signal.SIGTERM, timeout=2.0)
+        if vcam_sock_reader is not None:
+            vcam_sock_reader.join(timeout=1.5)
+        if vcam_sock_feeder is not None:
+            vcam_sock_feeder.close(timeout=1.0)
         if audio_feeder is not None:
             audio_feeder.close(timeout=2.0)
         if audio_proc is not None:
             _stop_proc(audio_proc, signal.SIGTERM, timeout=2.0)
         if audio_reader is not None:
             audio_reader.join(timeout=2.0)
+        if vmic_feeder is not None:
+            vmic_feeder.close(timeout=1.0)
         if player_feeder is not None:
             player_feeder.close(timeout=2.0)
         if player_proc is not None:
@@ -3876,6 +4055,7 @@ def _cli_session(args):
     device_id = _pop_option(args, "--device-id")
     output_dir = _pop_option(args, "--output-dir")
     v4l2_device = _pop_option(args, "--v4l2-dev") or ""
+    vdev_dir = _pop_option(args, "--vdev-dir") or ""
     auto_rotate = _pop_option(args, "--auto-rotate", takes_value=False)
     if len(args) == 8:
         mode, lens, rotation, mic, quality, bitrate, view, monitor = args
@@ -3889,6 +4069,8 @@ def _cli_session(args):
         parse_endpoint(endpoint)
     if v4l2_device and not valid_v4l2_device(v4l2_device):
         raise CompanionError("Invalid virtual camera device.")
+    if vdev_dir and not valid_vdev_dir(vdev_dir):
+        raise CompanionError("Invalid virtual device directory.")
     with tempfile.TemporaryDirectory(prefix="phonecam-", dir="/dev/shm") as session:
         _default_report(f"source {session}")
         run_session(
@@ -3900,6 +4082,7 @@ def _cli_session(args):
             watch_stdin=True,
             output_dir=output_dir,
             v4l2_device=v4l2_device,
+            vdev_dir=vdev_dir,
             auto_rotate=auto_rotate,
         )
 

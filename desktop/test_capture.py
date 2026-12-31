@@ -300,5 +300,13 @@ class Media(unittest.TestCase):
         self.assertIn("--v4l2-sink=/dev/video2", cmd)
         test_cmd = c.phone_command("back", "0", "phone", "test", Path("/tmp/a.mka"), v4l2_device="/dev/video2")
         self.assertNotIn("--v4l2-sink=/dev/video2", test_cmd)
+        hub_cmd = c.phone_command("back", "0", "phone", "preview", None,
+                                  monitor="off", v4l2_device="/dev/video2",
+                                  vdev_dir="/dev/shm/phonecam-vdev-test1")
+        self.assertNotIn("--v4l2-sink=/dev/video2", hub_cmd)
+        self.assertIn("--audio-source=mic", hub_cmd)
+        self.assertIn("--no-audio-playback", hub_cmd)
+        self.assertTrue(c.valid_vdev_dir("/dev/shm/phonecam-vdev-test1"))
+        self.assertFalse(c.valid_vdev_dir("/tmp/phonecam-vdev-test1"))
         with self.assertRaisesRegex(c.CaptureError, "Invalid virtual camera"):
             c.phone_command("back", "0", "phone", "preview", None, v4l2_device="/tmp/bad")

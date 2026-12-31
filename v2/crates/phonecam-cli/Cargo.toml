@@ -1,0 +1,27 @@
+[package]
+name = "phonecam-cli"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "phonecam-v2"
+path = "src/main.rs"
+
+[lints]
+workspace = true
+
+[dependencies]
+clap.workspace = true
+ctrlc.workspace = true
+phonecam-core.workspace = true
+phonecam-media.workspace = true
+phonecam-proto.workspace = true
+phonecam-transport.workspace = true
+serde_json.workspace = true
+
+[target.'cfg(target_os = "linux")'.dependencies]
+phonecam-platform-linux.workspace = true
+
+[target.'cfg(target_os = "windows")'.dependencies]
+phonecam-platform-windows.workspace = true

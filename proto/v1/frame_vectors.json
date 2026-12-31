@@ -1,0 +1,50 @@
+{
+  "version": 1,
+  "header_size": 13,
+  "max_payload": 8388608,
+  "default_port": 42100,
+  "heartbeat_interval_ms": 2000,
+  "read_timeout_ms": 12000,
+  "msg_types": {
+    "ctrl": 1,
+    "video": 2,
+    "audio": 3,
+    "heartbeat": 4
+  },
+  "valid_frames": [
+    {
+      "name": "heartbeat_empty",
+      "type": 4,
+      "pts_us": 0,
+      "payload_hex": "",
+      "wire_hex": "04000000000000000000000000"
+    },
+    {
+      "name": "ctrl_stop",
+      "type": 1,
+      "pts_us": 0,
+      "payload_hex": "7b2274797065223a2273746f70227d",
+      "wire_hex": "010000000f00000000000000007b2274797065223a2273746f70227d"
+    },
+    {
+      "name": "video_with_pts",
+      "type": 2,
+      "pts_us": 16666,
+      "payload_hex": "0000000167",
+      "wire_hex": "0200000005000000000000411a0000000167"
+    },
+    {
+      "name": "audio_with_large_pts",
+      "type": 3,
+      "pts_us": 123456789012,
+      "payload_hex": "fff15040",
+      "wire_hex": "03000000040000001cbe991a14fff15040"
+    }
+  ],
+  "invalid_headers_hex": [
+    "00000000000000000000000000",
+    "05000000000000000000000000",
+    "01008000010000000000000000",
+    "02000000008000000000000000"
+  ]
+}

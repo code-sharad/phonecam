@@ -1,0 +1,46 @@
+{
+  "version": 1,
+  "messages": [
+    {
+      "name": "hello",
+      "json": "{\"type\":\"hello\",\"v\":1,\"role\":\"laptop\",\"device_id\":\"0123456789abcdef\",\"name\":\"workstation\"}"
+    },
+    {
+      "name": "pair_code",
+      "json": "{\"type\":\"pair_code\",\"v\":1,\"code\":\"123456\",\"device_id\":\"0123456789abcdef\",\"name\":\"workstation\"}"
+    },
+    {
+      "name": "start_preview_hevc",
+      "json": "{\"type\":\"start\",\"mode\":\"preview\",\"lens\":\"back\",\"rotation\":0,\"quality\":\"1080\",\"bitrate_mbps\":16,\"fps\":30,\"audio\":true,\"codec\":\"hevc\",\"auto_rotate\":false}"
+    },
+    {
+      "name": "stop",
+      "json": "{\"type\":\"stop\"}"
+    },
+    {
+      "name": "set_rotation_180",
+      "json": "{\"type\":\"set_rotation\",\"rotation\":180}"
+    },
+    {
+      "name": "set_zoom",
+      "json": "{\"type\":\"set_zoom\",\"ratio\":2.5}"
+    },
+    {
+      "name": "set_focus_point",
+      "json": "{\"type\":\"set_focus\",\"x\":0.5,\"y\":0.5}"
+    },
+    {
+      "name": "set_focus_reset",
+      "json": "{\"type\":\"set_focus\",\"reset\":true}"
+    },
+    {
+      "name": "set_look",
+      "json": "{\"type\":\"set_look\",\"preset\":\"soft_skin\",\"intensity\":0.75,\"brightness\":0.0,\"warmth\":0.05,\"vignette\":0.1}"
+    }
+  ],
+  "valid_rotations": [0, 90, 180, 270],
+  "invalid_rotations": [-90, 45, 360],
+  "valid_qualities": ["720", "1080"],
+  "valid_bitrates_mbps": [4, 8, 12, 16, 24],
+  "valid_looks": ["natural", "clean", "soft_skin", "warm", "cinema", "bw", "balanced"]
+}

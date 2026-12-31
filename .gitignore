@@ -20,6 +20,9 @@ __pycache__/
 *.test
 *.out
 
+# Rust v2 build output
+/v2/target/
+
 # Android / Gradle
 android/.gradle/
 android/.kotlin/

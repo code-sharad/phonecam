@@ -41,7 +41,33 @@ jobs:
         run: chmod +x desktop/native/phonecam-webrtc
       - name: Run unit tests
         working-directory: desktop
-        run: python3 -B -m unittest -v test_capture test_companion
+        run: python3 -B -m unittest -v test_capture test_companion test_virtual_devices
+
+  rust-v2:
+    name: Rust v2 (${{ matrix.os }})
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    defaults:
+      run:
+        working-directory: v2
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install FFmpeg (Linux)
+        if: runner.os == 'Linux'
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends ffmpeg
+      - name: Install FFmpeg (Windows)
+        if: runner.os == 'Windows'
+        run: choco install ffmpeg --no-progress
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+      - name: Test workspace
+        run: cargo test --workspace --locked
+      - name: Clippy lints
+        run: cargo clippy --workspace --locked --all-targets -- -D warnings
 
   go-webrtc:
     name: Go WebRTC Helper

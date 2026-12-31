@@ -1,0 +1,17 @@
+[package]
+name = "phonecam-transport"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+phonecam-core.workspace = true
+phonecam-proto.workspace = true
+rustls.workspace = true
+rcgen.workspace = true
+thiserror.workspace = true
+time.workspace = true
+zeroize.workspace = true

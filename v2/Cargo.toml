@@ -1,0 +1,48 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/phonecam-proto",
+    "crates/phonecam-core",
+    "crates/phonecam-media",
+    "crates/phonecam-transport",
+    "crates/phonecam-platform-linux",
+    "crates/phonecam-platform-windows",
+    "crates/phonecam-cli",
+    "crates/phonecam-ui",
+]
+
+[workspace.package]
+version = "0.2.0-alpha.1"
+edition = "2024"
+license = "Apache-2.0"
+
+[workspace.lints.rust]
+unsafe_code = "warn"
+missing_debug_implementations = "warn"
+
+[workspace.lints.clippy]
+all = "warn"
+unwrap_used = "warn"
+expect_used = "warn"
+panic = "warn"
+
+[workspace.dependencies]
+phonecam-proto = { path = "crates/phonecam-proto" }
+phonecam-core = { path = "crates/phonecam-core" }
+phonecam-media = { path = "crates/phonecam-media" }
+phonecam-transport = { path = "crates/phonecam-transport" }
+phonecam-platform-linux = { path = "crates/phonecam-platform-linux" }
+phonecam-platform-windows = { path = "crates/phonecam-platform-windows" }
+
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+thiserror = "2.0"
+clap = { version = "4.5", features = ["derive"] }
+sha2 = "0.10"
+hex = "0.4"
+libc = "0.2"
+ctrlc = "3.4"
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
+rcgen = { version = "0.13", default-features = false, features = ["crypto", "ring", "pem"] }
+time = { version = "0.3", features = ["formatting", "macros"] }
+zeroize = { version = "1.8", features = ["derive"] }

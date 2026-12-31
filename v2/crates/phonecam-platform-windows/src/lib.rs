@@ -74,21 +74,37 @@ impl WindowsPlatform {
 
     #[cfg(target_os = "windows")]
     pub fn current_os_build() -> Option<u32> {
-        // Use `GetVersionExW`? Deprecated on Win8.1+ unless manifested; `CurrentBuildNumber`
-        // under HKLM matches Windows 11 reliably once called via reg.exe or RtlGetVersion.
-        // Here we invoke `cmd /c ver` fallback only as zero-unsafe check until RtlGetVersion FFI lands.
-        let out = std::process::Command::new("powershell")
-            .args([
-                "-NoProfile",
-                "-Command",
-                "[System.Environment]::OSVersion.Version.Build",
-            ])
-            .output()
-            .ok()?;
-        String::from_utf8_lossy(&out.stdout)
-            .trim()
-            .parse::<u32>()
-            .ok()
+        use std::ptr;
+        use windows_sys::Win32::Foundation::ERROR_SUCCESS;
+        use windows_sys::Win32::System::Registry::{
+            HKEY_LOCAL_MACHINE, RRF_RT_REG_SZ, RegGetValueW,
+        };
+
+        let subkey: Vec<u16> = r"SOFTWARE\Microsoft\Windows NT\CurrentVersion"
+            .encode_utf16()
+            .chain([0])
+            .collect();
+        let value: Vec<u16> = "CurrentBuildNumber".encode_utf16().chain([0]).collect();
+        let mut buffer = [0u16; 16];
+        let mut size = std::mem::size_of_val(&buffer) as u32;
+        // Both inputs are null-terminated and size describes the stack buffer in bytes.
+        #[allow(unsafe_code)]
+        let status = unsafe {
+            RegGetValueW(
+                HKEY_LOCAL_MACHINE,
+                subkey.as_ptr(),
+                value.as_ptr(),
+                RRF_RT_REG_SZ,
+                ptr::null_mut(),
+                buffer.as_mut_ptr().cast(),
+                &mut size,
+            )
+        };
+        if status != ERROR_SUCCESS {
+            return None;
+        }
+        let end = buffer.iter().position(|unit| *unit == 0)?;
+        String::from_utf16(&buffer[..end]).ok()?.parse().ok()
     }
 
     #[cfg(not(target_os = "windows"))]

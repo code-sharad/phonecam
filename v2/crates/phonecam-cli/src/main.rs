@@ -11,7 +11,6 @@ use phonecam_proto::{
 use phonecam_transport::{
     Identity, candidate_endpoints, connect_first_paired, pair_with_code, resolve_socket_addr,
 };
-use std::io::ErrorKind;
 use std::process::ExitCode;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
@@ -68,6 +67,10 @@ enum Command {
         #[arg(long)]
         addr: Option<String>,
     },
+    /// List trusted phones and their certificate fingerprints.
+    Paired,
+    /// Remove a phone from the desktop trust store.
+    Forget { device_id: String },
     /// Stream phone camera & mic over mTLS TCP to virtual devices (and optional MP4).
     Stream {
         #[arg(long, value_enum, default_value_t = CliMode::Preview)]
@@ -295,55 +298,18 @@ fn run_stream(platform: &dyn PlatformBackend, opts: StreamOpts) -> ExitCode {
         codec: Some(start_codec),
         auto_rotate: false,
     };
-    let start_frame = match Frame::ctrl(&start_msg) {
-        Ok(f) => f,
+    let phonecam_transport::StartedStream {
+        width: active_w,
+        height: active_h,
+        fps: active_fps,
+        codec: active_codec,
+    } = match client.start_stream(&start_msg, Duration::from_millis(250), || {
+        stop_flag.load(Ordering::Relaxed)
+    }) {
+        Ok(started) => started,
         Err(err) => {
             eprintln!("error: {err}");
             return ExitCode::FAILURE;
-        }
-    };
-    if let Err(err) = client.send_frame(&start_frame) {
-        eprintln!("error: failed sending start: {err}");
-        return ExitCode::FAILURE;
-    }
-
-    let _ = client.set_read_timeout(Some(Duration::from_millis(250)));
-    let started_deadline = Instant::now() + Duration::from_secs(10);
-    let (active_w, active_h, active_fps, active_codec) = loop {
-        if stop_flag.load(Ordering::Relaxed) || Instant::now() >= started_deadline {
-            eprintln!("error: timed out waiting for phone start acknowledgement");
-            return ExitCode::FAILURE;
-        }
-        match client.recv_frame() {
-            Ok(Some(frame)) if frame.msg_type == MsgType::Ctrl => match frame.parse_ctrl() {
-                Ok(CtrlMessage::Started {
-                    width,
-                    height,
-                    fps,
-                    codec,
-                    ..
-                }) => {
-                    break (width, height, fps.max(1), codec.unwrap_or(VideoCodec::H264));
-                }
-                Ok(CtrlMessage::Error { message, .. }) => {
-                    eprintln!("error: phone rejected start: {message}");
-                    return ExitCode::FAILURE;
-                }
-                _ => {}
-            },
-            Ok(Some(_)) => {}
-            Ok(None) => {
-                eprintln!("error: phone disconnected before start");
-                return ExitCode::FAILURE;
-            }
-            Err(phonecam_transport::TransportError::Io(e))
-                if matches!(e.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut) => {}
-            Err(phonecam_transport::TransportError::Protocol(phonecam_proto::ProtoError::Io(e)))
-                if matches!(e.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut) => {}
-            Err(err) => {
-                eprintln!("error: {err}");
-                return ExitCode::FAILURE;
-            }
         }
     };
 
@@ -419,7 +385,9 @@ fn run_stream(platform: &dyn PlatformBackend, opts: StreamOpts) -> ExitCode {
 
     loop {
         let now = Instant::now();
-        let hit_limit = seconds.map(|s| now.duration_since(began).as_secs() >= s).unwrap_or(false);
+        let hit_limit = seconds
+            .map(|s| now.duration_since(began).as_secs() >= s)
+            .unwrap_or(false);
         if !stop_sent && (stop_flag.load(Ordering::Relaxed) || hit_limit) {
             if let Ok(f) = Frame::ctrl(&CtrlMessage::Stop) {
                 let _ = client.send_frame(&f);
@@ -442,7 +410,10 @@ fn run_stream(platform: &dyn PlatformBackend, opts: StreamOpts) -> ExitCode {
             break;
         }
         if now.duration_since(last_report) >= Duration::from_secs(1) {
-            let db = peak_db.lock().map(|mut g| std::mem::replace(&mut *g, -60)).unwrap_or(-60);
+            let db = peak_db
+                .lock()
+                .map(|mut g| std::mem::replace(&mut *g, -60))
+                .unwrap_or(-60);
             println!(
                 "stats: video_frames={video_frames} audio_frames={audio_frames} \
                  mbps={:.2} mic_peak={db}dBFS",
@@ -481,10 +452,7 @@ fn run_stream(platform: &dyn PlatformBackend, opts: StreamOpts) -> ExitCode {
                 }
             }
             Ok(None) => break,
-            Err(phonecam_transport::TransportError::Io(e))
-                if matches!(e.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut) => {}
-            Err(phonecam_transport::TransportError::Protocol(phonecam_proto::ProtoError::Io(e)))
-                if matches!(e.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut) => {}
+            Err(err) if err.is_timeout() => {}
             Err(err) => {
                 if !stop_sent {
                     eprintln!("error: stream ended: {err}");
@@ -565,7 +533,11 @@ fn main() -> ExitCode {
             let _ = ctrlc::set_handler(move || {
                 stop_cb.store(true, Ordering::Relaxed);
             });
-            let (cw, ch) = if quality == 720 { (1280, 720) } else { (1920, 1080) };
+            let (cw, ch) = if quality == 720 {
+                (1280, 720)
+            } else {
+                (1920, 1080)
+            };
             #[cfg(target_os = "linux")]
             {
                 let mut cam = phonecam_platform_linux::LinuxVirtualCam::default();
@@ -584,7 +556,10 @@ fn main() -> ExitCode {
                 }
                 let began = Instant::now();
                 while !stop_flag.load(Ordering::Relaxed) {
-                    if seconds.map(|s| began.elapsed().as_secs() >= s).unwrap_or(false) {
+                    if seconds
+                        .map(|s| began.elapsed().as_secs() >= s)
+                        .unwrap_or(false)
+                    {
                         break;
                     }
                     std::thread::sleep(Duration::from_millis(100));
@@ -596,7 +571,9 @@ fn main() -> ExitCode {
             #[cfg(not(target_os = "linux"))]
             {
                 let _ = (cw, ch, seconds, stop_flag);
-                eprintln!("standby virtual devices are implemented on Linux; Windows 11 backend is Phase 3");
+                eprintln!(
+                    "standby virtual devices are implemented on Linux; Windows 11 backend is Phase 3"
+                );
                 return ExitCode::FAILURE;
             }
             ExitCode::SUCCESS
@@ -632,6 +609,34 @@ fn main() -> ExitCode {
                 }
                 Err(err) => {
                     eprintln!("error: {err}");
+                    ExitCode::FAILURE
+                }
+            }
+        }
+        Command::Paired => {
+            let store = match PairedStore::open(platform.state_dir().join("tls")) {
+                Ok(store) => store,
+                Err(err) => {
+                    eprintln!("error: could not open paired store: {err}");
+                    return ExitCode::FAILURE;
+                }
+            };
+            for device in store.all() {
+                println!("{}\t{}\t{}", device.device_id, device.name, device.sha256);
+            }
+            ExitCode::SUCCESS
+        }
+        Command::Forget { device_id } => {
+            let result = PairedStore::open(platform.state_dir().join("tls"))
+                .and_then(|mut store| store.remove(&device_id));
+            match result {
+                Ok(true) => ExitCode::SUCCESS,
+                Ok(false) => {
+                    eprintln!("error: unknown phone ID {device_id}");
+                    ExitCode::FAILURE
+                }
+                Err(err) => {
+                    eprintln!("error: could not forget phone: {err}");
                     ExitCode::FAILURE
                 }
             }

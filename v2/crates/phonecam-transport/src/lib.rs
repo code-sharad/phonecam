@@ -9,19 +9,21 @@ use phonecam_core::{
 };
 use phonecam_proto::{
     CtrlMessage, DEFAULT_PORT, Frame, HEADER_SIZE, PROTOCOL_VERSION, ProtoError, READ_TIMEOUT_MS,
-    decode_header, read_frame,
+    VideoCodec, decode_header, read_frame,
 };
 use rcgen::{CertificateParams, DistinguishedName, DnType, KeyPair, PKCS_ECDSA_P256_SHA256};
 use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
 use rustls::pki_types::{CertificateDer, PrivateKeyDer, ServerName, UnixTime, pem::PemObject};
 use rustls::server::danger::{ClientCertVerified, ClientCertVerifier};
-use rustls::{ClientConfig, DigitallySignedStruct, Error as TlsError, ServerConfig, SignatureScheme};
+use rustls::{
+    ClientConfig, DigitallySignedStruct, Error as TlsError, ServerConfig, SignatureScheme,
+};
 use std::fs;
 use std::io::{self, Read, Write};
 use std::net::{SocketAddr, TcpStream, ToSocketAddrs};
 use std::path::Path;
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use thiserror::Error;
 use zeroize::Zeroizing;
 
@@ -33,6 +35,8 @@ pub enum TransportError {
     InvalidPairCode,
     #[error("pairing rejected or failed: {0}")]
     PairingFailed(String),
+    #[error("phone rejected capture: {0}")]
+    CaptureRejected(String),
     #[error("no reachable phone endpoint found")]
     Unreachable,
     #[error("certificate generation failed: {0}")]
@@ -75,6 +79,7 @@ impl Identity {
 
     pub fn load_or_create(dir: &Path, common_name: &str) -> Result<Self, TransportError> {
         phonecam_core::pairing::ensure_private_dir(dir)?;
+        let _lock = phonecam_core::pairing::lock_state_file(&dir.join("identity.lock"))?;
         let cert_path = dir.join("laptop.crt");
         let key_path = dir.join("laptop.key");
         if cert_path.exists() && key_path.exists() {
@@ -285,6 +290,24 @@ pub fn build_pinned_server_config(
     Ok(Arc::new(cfg))
 }
 
+impl TransportError {
+    pub fn is_timeout(&self) -> bool {
+        matches!(
+            self,
+            Self::Io(err) | Self::Protocol(ProtoError::Io(err))
+                if matches!(err.kind(), io::ErrorKind::TimedOut | io::ErrorKind::WouldBlock)
+        )
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct StartedStream {
+    pub width: u32,
+    pub height: u32,
+    pub fps: u32,
+    pub codec: VideoCodec,
+}
+
 #[derive(Debug)]
 pub struct FramedTlsClient {
     stream: rustls::StreamOwned<rustls::ClientConnection, TcpStream>,
@@ -323,7 +346,11 @@ impl FrameReader {
 }
 
 // Preserve the cursor when the socket times out partway through a header or payload.
-fn read_remaining(stream: &mut impl Read, bytes: &mut [u8], offset: &mut usize) -> io::Result<bool> {
+fn read_remaining(
+    stream: &mut impl Read,
+    bytes: &mut [u8],
+    offset: &mut usize,
+) -> io::Result<bool> {
     while *offset < bytes.len() {
         match stream.read(&mut bytes[*offset..]) {
             Ok(0) => return Ok(false),
@@ -370,6 +397,67 @@ impl FramedTlsClient {
     pub fn set_read_timeout(&mut self, timeout: Option<Duration>) -> Result<(), TransportError> {
         self.stream.sock.set_read_timeout(timeout)?;
         Ok(())
+    }
+
+    /// Start capture and wait for the phone's negotiated format.
+    ///
+    /// Cancel is evaluated between reads, including socket read timeouts.
+    pub fn start_stream(
+        &mut self,
+        start: &CtrlMessage,
+        poll_interval: Duration,
+        mut cancelled: impl FnMut() -> bool,
+    ) -> Result<StartedStream, TransportError> {
+        self.set_read_timeout(Some(poll_interval))?;
+        if cancelled() {
+            return Err(io::Error::other("capture cancelled").into());
+        }
+        self.send_frame(&Frame::ctrl(start)?)?;
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while !cancelled() && Instant::now() < deadline {
+            let frame = match self.recv_frame() {
+                Ok(Some(frame)) if frame.msg_type == phonecam_proto::MsgType::Ctrl => frame,
+                Ok(Some(_)) => continue,
+                Ok(None) => {
+                    return Err(io::Error::new(
+                        io::ErrorKind::UnexpectedEof,
+                        "phone disconnected before capture started",
+                    )
+                    .into());
+                }
+                Err(err) if err.is_timeout() => continue,
+                Err(err) => return Err(err),
+            };
+            match frame.parse_ctrl()? {
+                CtrlMessage::Started {
+                    width,
+                    height,
+                    fps,
+                    codec,
+                    ..
+                } => {
+                    return Ok(StartedStream {
+                        width,
+                        height,
+                        fps: fps.max(1),
+                        codec: codec.unwrap_or(VideoCodec::H264),
+                    });
+                }
+                CtrlMessage::Error { message, .. } => {
+                    return Err(TransportError::CaptureRejected(message));
+                }
+                _ => {}
+            }
+        }
+        if Instant::now() >= deadline {
+            Err(io::Error::new(
+                io::ErrorKind::TimedOut,
+                "waiting for phone capture acknowledgement",
+            )
+            .into())
+        } else {
+            Err(io::Error::other("capture cancelled").into())
+        }
     }
 
     pub fn peer_hello(
@@ -467,18 +555,21 @@ pub fn candidate_endpoints(
         {
             push_unique(h.to_string(), p);
         } else {
-            push_unique(ep.to_string(), store.map(|d| d.port).unwrap_or(default_port));
+            push_unique(
+                ep.to_string(),
+                store.map(|d| d.port).unwrap_or(default_port),
+            );
         }
         return out;
     }
     let port = store.map(|d| d.port).unwrap_or(default_port);
-    if let Some(gw) = gateway_ipv4.map(str::trim).filter(|s| !s.is_empty()) {
-        push_unique(gw.to_string(), port);
-    }
     if let Some(dev) = store {
         for ip in &dev.last_ips {
             push_unique(ip.clone(), dev.port);
         }
+    }
+    if let Some(gw) = gateway_ipv4.map(str::trim).filter(|s| !s.is_empty()) {
+        push_unique(gw.to_string(), port);
     }
     out
 }
@@ -512,23 +603,20 @@ pub fn connect_first_paired(
                 continue;
             }
         };
-        let mut client =
-            match FramedTlsClient::connect_pinned(addr, identity, &target.sha256, connect_timeout) {
-                Ok(c) => c,
-                Err(e) => {
-                    last_err = e;
-                    continue;
-                }
-            };
+        let mut client = match FramedTlsClient::connect_pinned(
+            addr,
+            identity,
+            &target.sha256,
+            connect_timeout,
+        ) {
+            Ok(c) => c,
+            Err(e) => {
+                last_err = e;
+                continue;
+            }
+        };
         match client.peer_hello(identity, laptop_name) {
             Ok(reply @ CtrlMessage::HelloOk { .. }) => {
-                let mut updated = target.clone();
-                if !updated.last_ips.contains(&host) {
-                    updated.last_ips.insert(0, host.clone());
-                    updated.last_ips.truncate(5);
-                }
-                updated.port = port;
-                let _ = store.upsert(updated);
                 return Ok((client, reply, host, port));
             }
             Ok(CtrlMessage::Error { message, .. }) => {
@@ -593,7 +681,9 @@ pub fn pair_with_code(
     tls.flush()?;
 
     let Some(frame) = read_frame(&mut tls)? else {
-        return Err(TransportError::PairingFailed("phone closed connection".into()));
+        return Err(TransportError::PairingFailed(
+            "phone closed connection".into(),
+        ));
     };
     let reply = frame.parse_ctrl()?;
     let (phone_id, phone_name, claimed_fp) = match reply {
@@ -607,7 +697,9 @@ pub fn pair_with_code(
             return Err(TransportError::PairingFailed(message));
         }
         _ => {
-            return Err(TransportError::PairingFailed("unexpected pairing reply".into()));
+            return Err(TransportError::PairingFailed(
+                "unexpected pairing reply".into(),
+            ));
         }
     };
     let actual_der = captured
@@ -616,8 +708,7 @@ pub fn pair_with_code(
         .and_then(|g| g.clone())
         .ok_or_else(|| TransportError::PairingFailed("missing peer certificate".into()))?;
     let actual_fp = sha256_hex(&actual_der);
-    if !valid_sha256(&claimed_fp)
-        || !constant_time_eq(actual_fp.as_bytes(), claimed_fp.as_bytes())
+    if !valid_sha256(&claimed_fp) || !constant_time_eq(actual_fp.as_bytes(), claimed_fp.as_bytes())
     {
         return Err(TransportError::PairingFailed(
             "phone fingerprint mismatch".into(),
@@ -675,6 +766,37 @@ mod tests {
     use std::thread;
 
     #[test]
+    fn fragmented_frame_survives_header_and_payload_timeouts()
+    -> Result<(), Box<dyn std::error::Error>> {
+        struct TimedChunk<'a>(&'a [u8]);
+
+        impl Read for TimedChunk<'_> {
+            fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+                if self.0.is_empty() {
+                    return Err(io::ErrorKind::TimedOut.into());
+                }
+                self.0.read(buf)
+            }
+        }
+
+        let frame = Frame::ctrl(&CtrlMessage::Stop)?;
+        let mut bytes = frame.encode_to_vec()?;
+        bytes.extend(Frame::heartbeat().encode_to_vec()?);
+        let mut reader = FrameReader::default();
+        for chunk in [&bytes[..4], &bytes[4..HEADER_SIZE + 1]] {
+            assert!(matches!(
+                reader.recv(&mut TimedChunk(chunk)),
+                Err(TransportError::Io(err)) if err.kind() == io::ErrorKind::TimedOut
+            ));
+        }
+        let mut remaining = &bytes[HEADER_SIZE + 1..];
+        assert_eq!(reader.recv(&mut remaining)?, Some(frame));
+        assert_eq!(reader.recv(&mut remaining)?, Some(Frame::heartbeat()));
+        assert_eq!(reader.recv(&mut remaining)?, None);
+        Ok(())
+    }
+
+    #[test]
     fn mtls_pinned_loopback_accepts_match_and_rejects_mismatch()
     -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         let server_id = Identity::generate("phonecam-android")?;
@@ -685,23 +807,25 @@ mod tests {
         let listener = TcpListener::bind("127.0.0.1:0")?;
         let addr = listener.local_addr()?;
 
-        let handle = thread::spawn(move || -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
-            let (tcp, _) = listener.accept()?;
-            tcp.set_nodelay(true)?;
-            let conn = rustls::ServerConnection::new(server_cfg)?;
-            let mut tls = rustls::StreamOwned::new(conn, tcp);
-            let frame = read_frame(&mut tls)?.ok_or("missing hello frame")?;
-            assert!(matches!(frame.parse_ctrl()?, CtrlMessage::Hello { .. }));
-            let reply = Frame::ctrl(&CtrlMessage::HelloOk {
-                v: PROTOCOL_VERSION,
-                device_id: "phone1".to_string(),
-                name: "TestPhone".to_string(),
-                capabilities: None,
-            })?;
-            tls.write_all(&reply.encode_to_vec()?)?;
-            tls.flush()?;
-            Ok(())
-        });
+        let handle = thread::spawn(
+            move || -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+                let (tcp, _) = listener.accept()?;
+                tcp.set_nodelay(true)?;
+                let conn = rustls::ServerConnection::new(server_cfg)?;
+                let mut tls = rustls::StreamOwned::new(conn, tcp);
+                let frame = read_frame(&mut tls)?.ok_or("missing hello frame")?;
+                assert!(matches!(frame.parse_ctrl()?, CtrlMessage::Hello { .. }));
+                let reply = Frame::ctrl(&CtrlMessage::HelloOk {
+                    v: PROTOCOL_VERSION,
+                    device_id: "phone1".to_string(),
+                    name: "TestPhone".to_string(),
+                    capabilities: None,
+                })?;
+                tls.write_all(&reply.encode_to_vec()?)?;
+                tls.flush()?;
+                Ok(())
+            },
+        );
 
         let mut client = FramedTlsClient::connect_pinned(
             addr,

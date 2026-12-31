@@ -1,7 +1,7 @@
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
-use std::fs::{self, OpenOptions};
+use std::fs::{self, File, OpenOptions};
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use thiserror::Error;
@@ -109,16 +109,17 @@ impl PairedStore {
         if !valid_sha256(&device.sha256) {
             return Err(PairingError::InvalidFingerprint);
         }
-        self.records.insert(device.device_id.clone(), device);
-        self.save()
+        self.update(|records| {
+            records.insert(device.device_id.clone(), device);
+            ((), true)
+        })
     }
 
     pub fn remove(&mut self, device_id: &str) -> Result<bool, PairingError> {
-        let existed = self.records.remove(device_id).is_some();
-        if existed {
-            self.save()?;
-        }
-        Ok(existed)
+        self.update(|records| {
+            let removed = records.remove(device_id).is_some();
+            (removed, removed)
+        })
     }
 
     pub fn get(&self, device_id: &str) -> Option<&PairedDevice> {
@@ -135,10 +136,23 @@ impl PairedStore {
         self.records.values().collect()
     }
 
-    fn save(&self) -> Result<(), PairingError> {
-        let data = serde_json::to_vec_pretty(&self.records)?;
-        write_private_atomic(&self.path, &data)?;
-        Ok(())
+    fn update<T>(
+        &mut self,
+        edit: impl FnOnce(&mut BTreeMap<String, PairedDevice>) -> (T, bool),
+    ) -> Result<T, PairingError> {
+        let dir = self
+            .path
+            .parent()
+            .ok_or(io::Error::other("missing paired-store directory"))?;
+        let _lock = lock_state_file(&dir.join("paired.lock"))?;
+        let mut current = Self::open(dir)?;
+        let (result, changed) = edit(&mut current.records);
+        if changed {
+            let data = serde_json::to_vec_pretty(&current.records)?;
+            write_private_atomic(&self.path, &data)?;
+        }
+        self.records = current.records;
+        Ok(result)
     }
 }
 
@@ -152,17 +166,31 @@ pub fn ensure_private_dir(dir: &Path) -> io::Result<()> {
     Ok(())
 }
 
+/// Obtain an exclusive process lock for a state transaction.
+pub fn lock_state_file(path: &Path) -> io::Result<File> {
+    let mut opts = OpenOptions::new();
+    opts.read(true).write(true).create(true).truncate(false);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+    let file = opts.open(path)?;
+    file.lock()?;
+    Ok(file)
+}
+
 pub fn write_private_atomic(path: &Path, data: &[u8]) -> io::Result<()> {
     let parent = path
         .parent()
         .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "path has no parent"))?;
     ensure_private_dir(parent)?;
-    let tmp = parent.join(format!(
-        ".{}.tmp",
-        path.file_name()
-            .and_then(|n| n.to_str())
-            .unwrap_or("phonecam")
-    ));
+    let name = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("phonecam");
+    let _lock = lock_state_file(&parent.join(format!(".{name}.write.lock")))?;
+    let tmp = parent.join(format!(".{name}.tmp"));
     let mut opts = OpenOptions::new();
     opts.write(true).create(true).truncate(true);
     #[cfg(unix)]
@@ -211,9 +239,7 @@ mod tests {
             paired_at: "2026-12-31T00:00:00Z".to_string(),
         })?;
         let reloaded = PairedStore::open(&dir)?;
-        let dev = reloaded
-            .primary()
-            .ok_or("expected primary paired device")?;
+        let dev = reloaded.primary().ok_or("expected primary paired device")?;
         assert_eq!(dev.sha256, fp);
         assert_eq!(dev.name, "Pixel");
         let _ = fs::remove_dir_all(&dir);

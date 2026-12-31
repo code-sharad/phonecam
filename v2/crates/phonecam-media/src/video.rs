@@ -43,14 +43,14 @@ impl VideoDecoder {
                 "-nostdin",
                 "-loglevel",
                 "error",
+                "-filter_threads",
+                "1",
                 "-flags",
                 "low_delay",
                 "-probesize",
                 "32768",
                 "-analyzeduration",
                 "0",
-                "-avioflags",
-                "direct",
                 "-threads",
                 "2",
                 "-f",
@@ -67,11 +67,13 @@ impl VideoDecoder {
                 "rawvideo",
                 "-pix_fmt",
                 "yuyv422",
+                "-threads:v",
+                "1",
                 "pipe:1",
             ])
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
-            .stderr(Stdio::null())
+            .stderr(Stdio::inherit())
             .spawn()?;
 
         let stdin = child

@@ -15,8 +15,7 @@ use phonecam_media::{
 use phonecam_proto::{
     CtrlMessage, Frame, HEARTBEAT_INTERVAL_MS, MsgType, Quality, StreamMode, VideoCodec,
 };
-use phonecam_transport::{Identity, TransportError, connect_first_paired};
-use std::io::ErrorKind;
+use phonecam_transport::{Identity, StartedStream, connect_first_paired};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
@@ -147,12 +146,16 @@ impl Drop for SessionHandle {
     }
 }
 
+#[cfg(target_os = "linux")]
+type DeviceSlot<T> = Arc<Mutex<Option<Arc<Mutex<T>>>>>;
+
 struct VirtualDevices {
     #[cfg(target_os = "linux")]
-    cam: Option<Arc<Mutex<phonecam_platform_linux::LinuxVirtualCam>>>,
+    cam: DeviceSlot<phonecam_platform_linux::LinuxVirtualCam>,
     #[cfg(target_os = "linux")]
-    mic: Option<Arc<Mutex<phonecam_platform_linux::LinuxVirtualMic>>>,
+    mic: DeviceSlot<phonecam_platform_linux::LinuxVirtualMic>,
     enabled: bool,
+    quality: Quality,
     cam_status: String,
     mic_status: String,
 }
@@ -161,10 +164,11 @@ impl VirtualDevices {
     fn new(enabled: bool) -> Self {
         Self {
             #[cfg(target_os = "linux")]
-            cam: None,
+            cam: Arc::new(Mutex::new(None)),
             #[cfg(target_os = "linux")]
-            mic: None,
+            mic: Arc::new(Mutex::new(None)),
             enabled,
+            quality: Quality::P1080,
             cam_status: if enabled {
                 "Starting...".to_string()
             } else {
@@ -179,6 +183,7 @@ impl VirtualDevices {
     }
 
     fn apply_cam(&mut self, want: bool, quality: Quality) {
+        self.quality = quality;
         if !self.enabled {
             self.cam_status = if want {
                 "Disabled (test mode)".to_string()
@@ -194,7 +199,10 @@ impl VirtualDevices {
         }
         #[cfg(target_os = "linux")]
         {
-            if self.cam.is_some() {
+            let Ok(mut slot) = self.cam.lock() else {
+                return;
+            };
+            if slot.is_some() {
                 return;
             }
             let (width, height) = match quality {
@@ -209,11 +217,11 @@ impl VirtualDevices {
             }) {
                 Ok(phonecam_core::VirtualCameraState::Standby { endpoint }) => {
                     self.cam_status = format!("Standby ({endpoint} · YUYV)");
-                    self.cam = Some(Arc::new(Mutex::new(cam)));
+                    *slot = Some(Arc::new(Mutex::new(cam)));
                 }
                 Ok(phonecam_core::VirtualCameraState::Streaming { endpoint }) => {
                     self.cam_status = format!("Live ({endpoint} · YUYV)");
-                    self.cam = Some(Arc::new(Mutex::new(cam)));
+                    *slot = Some(Arc::new(Mutex::new(cam)));
                 }
                 Ok(phonecam_core::VirtualCameraState::Stopped) => {
                     self.cam_status = "Stopped".to_string();
@@ -244,18 +252,21 @@ impl VirtualDevices {
         }
         #[cfg(target_os = "linux")]
         {
-            if self.mic.is_some() {
+            let Ok(mut slot) = self.mic.lock() else {
+                return;
+            };
+            if slot.is_some() {
                 return;
             }
             let mut mic = phonecam_platform_linux::LinuxVirtualMic::default();
             match mic.start() {
                 Ok(phonecam_core::VirtualMicState::Ready { endpoint }) => {
                     self.mic_status = format!("Ready ({endpoint} · 48 kHz)");
-                    self.mic = Some(Arc::new(Mutex::new(mic)));
+                    *slot = Some(Arc::new(Mutex::new(mic)));
                 }
                 Ok(phonecam_core::VirtualMicState::Streaming { endpoint }) => {
                     self.mic_status = format!("Live ({endpoint} · 48 kHz)");
-                    self.mic = Some(Arc::new(Mutex::new(mic)));
+                    *slot = Some(Arc::new(Mutex::new(mic)));
                 }
                 Ok(phonecam_core::VirtualMicState::Stopped) => {
                     self.mic_status = "Stopped".to_string();
@@ -272,7 +283,7 @@ impl VirtualDevices {
     fn clear_to_standby(&mut self) {
         #[cfg(target_os = "linux")]
         {
-            if let Some(cam) = &self.cam
+            if let Some(cam) = self.cam.lock().ok().and_then(|slot| slot.clone())
                 && let Ok(g) = cam.lock()
             {
                 g.clear_to_standby();
@@ -280,7 +291,7 @@ impl VirtualDevices {
                     self.cam_status = format!("Standby ({endpoint} · YUYV)");
                 }
             }
-            if let Some(mic) = &self.mic
+            if let Some(mic) = self.mic.lock().ok().and_then(|slot| slot.clone())
                 && let Ok(g) = mic.lock()
             {
                 g.clear_buffer();
@@ -293,7 +304,7 @@ impl VirtualDevices {
 
     fn stop_cam(&mut self) {
         #[cfg(target_os = "linux")]
-        if let Some(cam) = self.cam.take()
+        if let Some(cam) = self.cam.lock().ok().and_then(|mut slot| slot.take())
             && let Ok(mut g) = cam.lock()
         {
             g.stop();
@@ -302,7 +313,7 @@ impl VirtualDevices {
 
     fn stop_mic(&mut self) {
         #[cfg(target_os = "linux")]
-        if let Some(mic) = self.mic.take()
+        if let Some(mic) = self.mic.lock().ok().and_then(|mut slot| slot.take())
             && let Ok(mut g) = mic.lock()
         {
             g.stop();
@@ -313,38 +324,20 @@ impl VirtualDevices {
         self.stop_cam();
         self.stop_mic();
     }
-
-    #[cfg(target_os = "linux")]
-    fn cam_handle(&self) -> Option<Arc<Mutex<phonecam_platform_linux::LinuxVirtualCam>>> {
-        self.cam.clone()
-    }
-
-    #[cfg(target_os = "linux")]
-    fn mic_handle(&self) -> Option<Arc<Mutex<phonecam_platform_linux::LinuxVirtualMic>>> {
-        self.mic.clone()
-    }
 }
 
 fn push_standby_preview(frame_sink: &FrameSink) {
     let standby = make_standby_yuyv(PREVIEW_W, PREVIEW_H);
     let mut rgba = Vec::new();
-    yuyv_to_rgba_scaled(&standby, PREVIEW_W, PREVIEW_H, PREVIEW_W, PREVIEW_H, &mut rgba);
+    yuyv_to_rgba_scaled(
+        &standby, PREVIEW_W, PREVIEW_H, PREVIEW_W, PREVIEW_H, &mut rgba,
+    );
     frame_sink(PREVIEW_W, PREVIEW_H, rgba);
 }
 
 fn emit(tx: &Sender<WorkerSnapshot>, wake: &WakeFn, snap: &WorkerSnapshot) {
     let _ = tx.send(snap.clone());
     wake();
-}
-
-fn is_timeout_err(err: &TransportError) -> bool {
-    match err {
-        TransportError::Io(e) => matches!(e.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut),
-        TransportError::Protocol(phonecam_proto::ProtoError::Io(e)) => {
-            matches!(e.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut)
-        }
-        _ => false,
-    }
 }
 
 struct StreamOutcome {
@@ -446,7 +439,7 @@ fn run_worker(
                 }
                 Ok(UiCommand::SetVirtualCam(on)) => {
                     prefs.virtual_cam_enabled = on;
-                    vdevs.apply_cam(on, prefs.quality);
+                    vdevs.apply_cam(on, vdevs.quality);
                     snap.vcam_status = vdevs.cam_status.clone();
                     emit(&event_tx, &wake, &snap);
                     None
@@ -499,6 +492,13 @@ fn run_worker(
             &wake,
             &stop_flag,
         );
+        if vdevs.quality != prefs.quality {
+            vdevs.stop_cam();
+        }
+        vdevs.apply_cam(prefs.virtual_cam_enabled, prefs.quality);
+        vdevs.apply_mic(prefs.virtual_mic_enabled);
+        session.rotation = prefs.rotation;
+        snap.active_rotation = prefs.rotation;
         vdevs.clear_to_standby();
         push_standby_preview(&frame_sink);
         snap.connected = false;
@@ -596,100 +596,43 @@ fn run_stream_session(
         codec: Some(start_codec),
         auto_rotate: prefs.auto_rotate,
     };
-    let Ok(start_frame) = Frame::ctrl(&start_msg) else {
-        let _ = session.apply(SessionEvent::Failed);
-        snap.notice = "Failed to encode start command".to_string();
-        return StreamOutcome {
-            restart_mode: None,
-            shutdown: false,
-        };
-    };
-    if let Err(err) = client.send_frame(&start_frame) {
-        let _ = session.apply(SessionEvent::Failed);
-        snap.notice = format!("Failed sending start: {err}");
-        return StreamOutcome {
-            restart_mode: None,
-            shutdown: false,
-        };
-    }
-
-    let _ = client.set_read_timeout(Some(Duration::from_millis(120)));
-    let started_deadline = Instant::now() + Duration::from_secs(10);
-    let (active_w, active_h, active_fps, active_codec) = loop {
-        if stop_flag.load(Ordering::Relaxed) {
+    let mut queued_commands = std::collections::VecDeque::new();
+    let mut shutdown = false;
+    let mut cancel = false;
+    let started = client.start_stream(&start_msg, Duration::from_millis(120), || {
+        shutdown |= stop_flag.load(Ordering::Relaxed);
+        while let Ok(command) = cmd_rx.try_recv() {
+            match command {
+                UiCommand::Stop => cancel = true,
+                UiCommand::Shutdown => shutdown = true,
+                command => queued_commands.push_back(command),
+            }
+        }
+        shutdown || cancel
+    });
+    let StartedStream {
+        width: active_w,
+        height: active_h,
+        fps: active_fps,
+        codec: active_codec,
+    } = match started {
+        Ok(started) => started,
+        Err(err) => {
+            for command in queued_commands {
+                match command {
+                    UiCommand::SetPrefs(next) => *prefs = next,
+                    UiCommand::SetRotation(deg) => prefs.rotation = deg,
+                    UiCommand::SetVirtualCam(on) => prefs.virtual_cam_enabled = on,
+                    UiCommand::SetVirtualMic(on) => prefs.virtual_mic_enabled = on,
+                    _ => {}
+                }
+            }
             let _ = session.apply(SessionEvent::Failed);
+            snap.notice = err.to_string();
             return StreamOutcome {
                 restart_mode: None,
-                shutdown: true,
+                shutdown,
             };
-        }
-        while let Ok(cmd) = cmd_rx.try_recv() {
-            match cmd {
-                UiCommand::Stop => {
-                    let _ = session.apply(SessionEvent::Failed);
-                    snap.notice = "Cancelled".to_string();
-                    return StreamOutcome {
-                        restart_mode: None,
-                        shutdown: false,
-                    };
-                }
-                UiCommand::Shutdown => {
-                    let _ = session.apply(SessionEvent::Failed);
-                    return StreamOutcome {
-                        restart_mode: None,
-                        shutdown: true,
-                    };
-                }
-                _ => {}
-            }
-        }
-        if Instant::now() >= started_deadline {
-            let _ = session.apply(SessionEvent::Failed);
-            snap.notice = "Timed out waiting for phone start acknowledgement".to_string();
-            return StreamOutcome {
-                restart_mode: None,
-                shutdown: false,
-            };
-        }
-        match client.recv_frame() {
-            Ok(Some(frame)) if frame.msg_type == MsgType::Ctrl => match frame.parse_ctrl() {
-                Ok(CtrlMessage::Started {
-                    width,
-                    height,
-                    fps,
-                    codec,
-                    ..
-                }) => {
-                    break (width, height, fps.max(1), codec.unwrap_or(VideoCodec::H264));
-                }
-                Ok(CtrlMessage::Error { message, .. }) => {
-                    let _ = session.apply(SessionEvent::Failed);
-                    snap.notice = format!("Phone rejected start: {message}");
-                    return StreamOutcome {
-                        restart_mode: None,
-                        shutdown: false,
-                    };
-                }
-                _ => {}
-            },
-            Ok(Some(_)) => {}
-            Ok(None) => {
-                let _ = session.apply(SessionEvent::Failed);
-                snap.notice = "Phone disconnected before start".to_string();
-                return StreamOutcome {
-                    restart_mode: None,
-                    shutdown: false,
-                };
-            }
-            Err(err) if is_timeout_err(&err) => {}
-            Err(err) => {
-                let _ = session.apply(SessionEvent::Failed);
-                snap.notice = format!("Stream handshake failed: {err}");
-                return StreamOutcome {
-                    restart_mode: None,
-                    shutdown: false,
-                };
-            }
         }
     };
 
@@ -712,11 +655,11 @@ fn run_stream_session(
     let decoded_video_cb = Arc::clone(&decoded_video_count);
     let sink_cb = Arc::clone(frame_sink);
     #[cfg(target_os = "linux")]
-    let cam_cb = vdevs.cam_handle();
+    let cam_cb = Arc::clone(&vdevs.cam);
     let mut rgba_scratch = Vec::new();
     let mut vdec = match VideoDecoder::spawn(active_codec, cw, ch, move |yuyv| {
         #[cfg(target_os = "linux")]
-        if let Some(cam) = &cam_cb
+        if let Some(cam) = cam_cb.lock().ok().and_then(|slot| slot.clone())
             && let Ok(mut g) = cam.lock()
         {
             let _ = g.push_yuyv_frame(&yuyv);
@@ -748,11 +691,11 @@ fn run_stream_session(
     let peak_db = Arc::new(AtomicI32::new(-60));
     let peak_cb = Arc::clone(&peak_db);
     #[cfg(target_os = "linux")]
-    let mic_cb = vdevs.mic_handle();
+    let mic_cb = Arc::clone(&vdevs.mic);
     let mut adec = match AudioDecoder::spawn(move |pcm, db| {
         peak_cb.fetch_max(db, Ordering::Relaxed);
         #[cfg(target_os = "linux")]
-        if let Some(mic) = &mic_cb
+        if let Some(mic) = mic_cb.lock().ok().and_then(|slot| slot.clone())
             && let Ok(mut g) = mic.lock()
         {
             let _ = g.push_pcm_s16le_mono(pcm);
@@ -806,9 +749,13 @@ fn run_stream_session(
 
     loop {
         let now = Instant::now();
-        while let Ok(cmd) = cmd_rx.try_recv() {
+        while let Some(cmd) = queued_commands
+            .pop_front()
+            .or_else(|| cmd_rx.try_recv().ok())
+        {
             match cmd {
                 UiCommand::Stop => {
+                    restart_mode = None;
                     if !stop_sent {
                         let _ = session.apply(SessionEvent::RequestStop);
                         if let Ok(f) = Frame::ctrl(&CtrlMessage::Stop) {
@@ -820,6 +767,7 @@ fn run_stream_session(
                 }
                 UiCommand::Shutdown => {
                     shutdown = true;
+                    restart_mode = None;
                     if !stop_sent {
                         if let Ok(f) = Frame::ctrl(&CtrlMessage::Stop) {
                             let _ = client.send_frame(&f);
@@ -854,7 +802,7 @@ fn run_stream_session(
                 },
                 UiCommand::SetVirtualCam(on) => {
                     prefs.virtual_cam_enabled = on;
-                    vdevs.apply_cam(on, prefs.quality);
+                    vdevs.apply_cam(on, vdevs.quality);
                     snap.vcam_status = vdevs.cam_status.clone();
                     emit(event_tx, wake, snap);
                 }
@@ -865,12 +813,41 @@ fn run_stream_session(
                     emit(event_tx, wake, snap);
                 }
                 UiCommand::SetPrefs(next) => {
+                    let stream_changed = next.lens != prefs.lens
+                        || next.quality != prefs.quality
+                        || next.bitrate_mbps != prefs.bitrate_mbps
+                        || next.use_phone_mic != prefs.use_phone_mic
+                        || next.auto_rotate != prefs.auto_rotate;
+                    let active_quality = vdevs.quality;
+                    vdevs.apply_cam(next.virtual_cam_enabled, active_quality);
+                    vdevs.apply_mic(next.virtual_mic_enabled);
+                    snap.vcam_status = vdevs.cam_status.clone();
+                    snap.vmic_status = vdevs.mic_status.clone();
                     *prefs = next;
+                    if stream_changed && !stop_sent {
+                        if mode == StreamMode::Record {
+                            snap.notice = "Capture settings saved for the next stream".to_string();
+                        } else {
+                            restart_mode = Some(mode);
+                        }
+                    }
+                    emit(event_tx, wake, snap);
+                }
+                UiCommand::StartRecord if mode == StreamMode::Preview && !stop_sent => {
+                    restart_mode = Some(StreamMode::Record);
                 }
                 UiCommand::StartPreview | UiCommand::StartRecord => {}
             }
         }
 
+        if restart_mode.is_some() && !stop_sent {
+            let _ = session.apply(SessionEvent::RequestStop);
+            if let Ok(frame) = Frame::ctrl(&CtrlMessage::Stop) {
+                let _ = client.send_frame(&frame);
+            }
+            stop_sent = true;
+            stop_deadline = Some(now + Duration::from_secs(1));
+        }
         if stop_flag.load(Ordering::Relaxed) && !stop_sent {
             shutdown = true;
             if let Ok(f) = Frame::ctrl(&CtrlMessage::Stop) {
@@ -933,7 +910,7 @@ fn run_stream_session(
                 }
                 break;
             }
-            Err(err) if is_timeout_err(&err) => {}
+            Err(err) if err.is_timeout() => {}
             Err(err) => {
                 if !stop_sent {
                     snap.notice = format!("Stream ended: {err}");
@@ -963,6 +940,7 @@ fn run_stream_session(
             }
         }
     }
+    let _ = session.apply(SessionEvent::RequestStop);
     let _ = session.apply(SessionEvent::Stopped);
     StreamOutcome {
         restart_mode,
@@ -1106,92 +1084,94 @@ mod tests {
         assert!(!nals.is_empty() && !adts.is_empty());
 
         let server_cfg = build_pinned_server_config(&phone_id, &laptop_id.sha256)?;
-        let server_thread = thread::spawn(move || -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
-            let (tcp, _) = listener.accept()?;
-            tcp.set_nodelay(true)?;
-            tcp.set_read_timeout(Some(Duration::from_millis(50)))?;
-            let conn = rustls::ServerConnection::new(server_cfg)?;
-            let mut tls = rustls::StreamOwned::new(conn, tcp);
+        let server_thread = thread::spawn(
+            move || -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+                let (tcp, _) = listener.accept()?;
+                tcp.set_nodelay(true)?;
+                tcp.set_read_timeout(Some(Duration::from_millis(50)))?;
+                let conn = rustls::ServerConnection::new(server_cfg)?;
+                let mut tls = rustls::StreamOwned::new(conn, tcp);
 
-            let hello = read_frame(&mut tls)?.ok_or("missing hello")?;
-            assert!(matches!(hello.parse_ctrl()?, CtrlMessage::Hello { .. }));
-            let hello_ok = Frame::ctrl(&CtrlMessage::HelloOk {
-                v: phonecam_proto::PROTOCOL_VERSION,
-                device_id: "phone1".to_string(),
-                name: "LoopbackPhone".to_string(),
-                capabilities: Some(Capabilities {
-                    video: vec!["h264".to_string()],
+                let hello = read_frame(&mut tls)?.ok_or("missing hello")?;
+                assert!(matches!(hello.parse_ctrl()?, CtrlMessage::Hello { .. }));
+                let hello_ok = Frame::ctrl(&CtrlMessage::HelloOk {
+                    v: phonecam_proto::PROTOCOL_VERSION,
+                    device_id: "phone1".to_string(),
+                    name: "LoopbackPhone".to_string(),
+                    capabilities: Some(Capabilities {
+                        video: vec!["h264".to_string()],
+                        fps: 30,
+                        bitrates: vec![8, 16],
+                        audio_hz: 48_000,
+                        rotation_egl: true,
+                        hevc: false,
+                        studio_controls: false,
+                        studio_looks: false,
+                    }),
+                })?;
+                tls.write_all(&hello_ok.encode_to_vec()?)?;
+                tls.flush()?;
+
+                let start = read_frame(&mut tls)?.ok_or("missing start")?;
+                assert!(matches!(start.parse_ctrl()?, CtrlMessage::Start { .. }));
+                let started = Frame::ctrl(&CtrlMessage::Started {
+                    width: 320,
+                    height: 180,
                     fps: 30,
-                    bitrates: vec![8, 16],
+                    audio: true,
+                    codec: Some(VideoCodec::H264),
                     audio_hz: 48_000,
-                    rotation_egl: true,
-                    hevc: false,
-                    studio_controls: false,
-                    studio_looks: false,
-                }),
-            })?;
-            tls.write_all(&hello_ok.encode_to_vec()?)?;
-            tls.flush()?;
+                    audio_channels: 1,
+                    session_id: Some("sess1".to_string()),
+                })?;
+                tls.write_all(&started.encode_to_vec()?)?;
+                tls.flush()?;
 
-            let start = read_frame(&mut tls)?.ok_or("missing start")?;
-            assert!(matches!(start.parse_ctrl()?, CtrlMessage::Start { .. }));
-            let started = Frame::ctrl(&CtrlMessage::Started {
-                width: 320,
-                height: 180,
-                fps: 30,
-                audio: true,
-                codec: Some(VideoCodec::H264),
-                audio_hz: 48_000,
-                audio_channels: 1,
-                session_id: Some("sess1".to_string()),
-            })?;
-            tls.write_all(&started.encode_to_vec()?)?;
-            tls.flush()?;
-
-            for (i, nal) in nals.iter().enumerate() {
-                let vf = Frame {
-                    msg_type: MsgType::Video,
-                    pts_us: (i as u64) * 33_333,
-                    payload: nal.clone(),
-                };
-                if tls.write_all(&vf.encode_to_vec()?).is_err() {
-                    break;
-                }
-                if i < adts.len() {
-                    let af = Frame {
-                        msg_type: MsgType::Audio,
-                        pts_us: (i as u64) * 21_333,
-                        payload: adts[i].clone(),
+                for (i, nal) in nals.iter().enumerate() {
+                    let vf = Frame {
+                        msg_type: MsgType::Video,
+                        pts_us: (i as u64) * 33_333,
+                        payload: nal.clone(),
                     };
-                    if tls.write_all(&af.encode_to_vec()?).is_err() {
+                    if tls.write_all(&vf.encode_to_vec()?).is_err() {
                         break;
                     }
-                }
-                let _ = tls.flush();
-                thread::sleep(Duration::from_millis(8));
-            }
-
-            let deadline = Instant::now() + Duration::from_secs(4);
-            while Instant::now() < deadline {
-                match read_frame(&mut tls) {
-                    Ok(Some(f)) if f.msg_type == MsgType::Ctrl => {
-                        if matches!(f.parse_ctrl(), Ok(CtrlMessage::Stop)) {
-                            let stopped = Frame::ctrl(&CtrlMessage::Stopped {
-                                reason: "user_stop".to_string(),
-                                drained: Some(true),
-                            })?;
-                            let _ = tls.write_all(&stopped.encode_to_vec()?);
-                            let _ = tls.flush();
+                    if i < adts.len() {
+                        let af = Frame {
+                            msg_type: MsgType::Audio,
+                            pts_us: (i as u64) * 21_333,
+                            payload: adts[i].clone(),
+                        };
+                        if tls.write_all(&af.encode_to_vec()?).is_err() {
                             break;
                         }
                     }
-                    Ok(Some(_)) => {}
-                    Ok(None) => break,
-                    Err(_) => {}
+                    let _ = tls.flush();
+                    thread::sleep(Duration::from_millis(8));
                 }
-            }
-            Ok(())
-        });
+
+                let deadline = Instant::now() + Duration::from_secs(4);
+                while Instant::now() < deadline {
+                    match read_frame(&mut tls) {
+                        Ok(Some(f)) if f.msg_type == MsgType::Ctrl => {
+                            if matches!(f.parse_ctrl(), Ok(CtrlMessage::Stop)) {
+                                let stopped = Frame::ctrl(&CtrlMessage::Stopped {
+                                    reason: "user_stop".to_string(),
+                                    drained: Some(true),
+                                })?;
+                                let _ = tls.write_all(&stopped.encode_to_vec()?);
+                                let _ = tls.flush();
+                                break;
+                            }
+                        }
+                        Ok(Some(_)) => {}
+                        Ok(None) => break,
+                        Err(_) => {}
+                    }
+                }
+                Ok(())
+            },
+        );
 
         let got_frames = Arc::new(AtomicU64::new(0));
         let got_frames_cb = Arc::clone(&got_frames);
@@ -1256,10 +1236,16 @@ mod tests {
         let _ = server_thread.join();
 
         assert!(saw_recording, "worker never entered Recording phase");
-        assert!(saw_blocked_rotate, "cross-parity rotation was not blocked during recording");
+        assert!(
+            saw_blocked_rotate,
+            "cross-parity rotation was not blocked during recording"
+        );
         assert!(saw_audio, "no audio frames received");
         assert!(peak_bars > 0, "audio peak meter never lit up");
-        assert!(got_frames.load(Ordering::Relaxed) > 0, "preview sink received no frames");
+        assert!(
+            got_frames.load(Ordering::Relaxed) > 0,
+            "preview sink received no frames"
+        );
         let saved = saved_path.ok_or("expected saved MP4 path")?;
         assert!(saved.exists(), "saved MP4 missing at {}", saved.display());
         let _ = std::fs::remove_dir_all(&base_dir);

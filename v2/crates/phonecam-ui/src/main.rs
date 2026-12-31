@@ -825,8 +825,12 @@ fn view(s: &AppState, _: &mut Cx<AppState>) -> El {
         )
 }
 
-fn main() {
-    rune::run(AppSpec::<AppState> {
+fn main() -> std::process::ExitCode {
+    if !cfg!(debug_assertions) && is_headless_cli() {
+        eprintln!("Headless capture requires a developer build of phonecam-ui.");
+        return std::process::ExitCode::FAILURE;
+    }
+    rune::App::new(AppSpec::<AppState> {
         setup: Some(setup),
         poll: Some(poll),
         scenes: &[
@@ -842,7 +846,15 @@ fn main() {
             }),
         ],
         ..AppSpec::new("PhoneCam v2", (1040.0, 600.0), AppState::default, view)
-    });
+    })
+    .on_close_request(|state, _| {
+        if let Some(mut worker) = state.worker.take() {
+            worker.shutdown();
+        }
+        rune::CloseResponse::Close
+    })
+    .run();
+    std::process::ExitCode::SUCCESS
 }
 
 #[cfg(test)]

@@ -119,7 +119,9 @@ impl VirtualMicBackend for LinuxVirtualMic {
                  node.nick=\"{VMIC_DESCRIPTION}\" \
                  media.role=Communication node.virtual=true priority.session=500"
             );
-            let mut proc = Command::new("pw-cat")
+            let mut command = Command::new("pw-cat");
+            crate::stop_child_with_parent(&mut command);
+            let mut proc = command
                 .args([
                     "--playback",
                     "--raw",

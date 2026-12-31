@@ -147,7 +147,10 @@ impl LinuxVirtualCam {
         let props = format!(
             "properties,media.class=Video/Source,media.role=Camera,node.name={VCAM_NODE_NAME},node.description={VCAM_DESCRIPTION}"
         );
-        Command::new("gst-launch-1.0")
+        let mut command = Command::new("gst-launch-1.0");
+        #[cfg(target_os = "linux")]
+        crate::stop_child_with_parent(&mut command);
+        command
             .args([
                 "-q",
                 "fdsrc",

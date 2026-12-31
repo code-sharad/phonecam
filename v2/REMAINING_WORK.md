@@ -79,7 +79,8 @@ Single consolidated checklist of everything left to ship PhoneCam v2 to producti
 - [ ] Build native installers / packages:
   - [ ] **Windows 11:** WiX or NSIS installer bundling `phonecam-ui.exe`, `phonecam-v2.exe`, `PhoneCamMfSource.dll`, and signed `PhoneCamVirtualAudioDriver` (`.inf`/`.cat`/`.sys`).
   - [ ] **Linux:** `.deb` (Debian/Ubuntu), `.rpm` (Fedora), Arch `PKGBUILD`, and/or AppImage with dynamic `v4l2loopback` setup script (`mokutil --sb-state` warning when Secure Boot is enabled) and `pipewire` / `gstreamer` recommendations.
-- [ ] Add release signing and build provenance for public installers.
+- [x] Generate signed GitHub attestations for release archives, APKs, and checksums.
+- [ ] Sign platform installers and native Windows binaries.
 - [ ] If a future installer redistributes FFmpeg, review the exact build and its licensing and source distribution obligations. [FFmpeg licensing](https://ffmpeg.org/legal.html)
 
 ---

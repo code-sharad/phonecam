@@ -173,6 +173,8 @@ jobs:
     runs-on: ubuntu-latest
     permissions:
       contents: write
+      id-token: write
+      attestations: write
     steps:
       - uses: actions/download-artifact@v4
         with:
@@ -200,6 +202,10 @@ jobs:
           fi
           rm -f release-assets/*.sha256
           (cd release-assets && sha256sum * > SHA256SUMS.txt)
+      - name: Attest release assets
+        uses: actions/attest@v4
+        with:
+          subject-path: release-assets/*
       - uses: softprops/action-gh-release@v2
         with:
           generate_release_notes: true
@@ -210,4 +216,5 @@ jobs:
             and microphone integration is still in development.
             A debug Android APK is included for testing. APKs signed with a
             different key require an uninstall and re-pairing before use.
+            Verify downloads with SHA256SUMS.txt or GitHub artifact attestations.
           files: release-assets/*

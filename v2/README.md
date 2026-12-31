@@ -56,6 +56,8 @@ From the repository root, run
 archive is built on Ubuntu 24.04 for x86-64. The archives include a CycloneDX
 inventory of Rust build and runtime dependencies and available license notices.
 Verify downloads against `SHA256SUMS.txt` on the release page.
+GitHub CLI users can also run
+`gh attestation verify ARCHIVE -R code-sharad/phonecam`.
 
 See [remaining work](REMAINING_WORK.md) for installers, system integration and
 device verification.

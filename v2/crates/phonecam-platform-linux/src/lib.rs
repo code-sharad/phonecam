@@ -7,6 +7,8 @@
 //! - `LinuxVirtualMic`: real non-monitor PipeWire `Audio/Source` (`PhoneCam Mic`, 48 kHz mono
 //!   `s16le`) via `pw-cat` (`F_SETPIPE_SZ=4096`), no fake speaker sink, auto-cleanup on exit.
 
+#![cfg(target_os = "linux")]
+
 pub mod vcam;
 pub mod vmic;
 

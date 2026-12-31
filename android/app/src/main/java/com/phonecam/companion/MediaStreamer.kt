@@ -9,6 +9,8 @@ import android.hardware.camera2.CameraCharacteristics
 import android.hardware.camera2.CameraDevice
 import android.hardware.camera2.CameraManager
 import android.hardware.camera2.CaptureRequest
+import android.hardware.camera2.CaptureResult
+import android.hardware.camera2.TotalCaptureResult
 import android.hardware.camera2.params.MeteringRectangle
 import android.hardware.camera2.params.OutputConfiguration
 import android.hardware.camera2.params.SessionConfiguration
@@ -384,6 +386,12 @@ class MediaStreamer(
     private var activeArraySize: Rect? = null
     private var maxAfRegions: Int = 0
     private var maxAeRegions: Int = 0
+    private val tuning = CaptureTuning(config.fps)
+    private val faceLight = FaceLight()
+    @Volatile private var lightTarget: FaceLight.Target? = null
+    private var lastLightSample = 0L
+    private var lastLightSeen = 0L
+    private var faceDetectionMode: Int? = null
     private var supportsContinuousVideoAf: Boolean = false
     private var supportsAutoAf: Boolean = false
     private var supportsAeLock: Boolean = false
@@ -430,10 +438,15 @@ class MediaStreamer(
     private var previewWidth: Int = 0
     private var previewHeight: Int = 0
     private var oesTextureId: Int = 0
+    private var adaptiveColor: AdaptiveColor? = null
+    private var uCorrection = -1
+    private var uAdaptive = -1
     private var glProgram: Int = 0
     private var uMvpHandle: Int = -1
     private var uStHandle: Int = -1
     private var uCropHandle: Int = -1
+    private var uFaceHandle = -1
+    private var uFillHandle = -1
     private var uTexelSizeHandle: Int = -1
     private var uLookModeHandle: Int = -1
     private var uLookIntensityHandle: Int = -1
@@ -539,8 +552,7 @@ class MediaStreamer(
         val cHandler = cameraHandler
         if (repeat != null && session != null && cHandler != null && !stopped.get()) {
             try {
-                val request = buildCaptureRequest(repeat.first, repeat.second, triggerAfStart = false).build()
-                session.setRepeatingRequest(request, null, cHandler)
+                submitRepeating(session, repeat.first, repeat.second, cHandler)
             } catch (e: Exception) {
                 if (!stopped.get()) {
                     Log.e(TAG, "Failed starting repeating capture request", e)
@@ -935,6 +947,14 @@ class MediaStreamer(
         activeArraySize = characteristics.get(CameraCharacteristics.SENSOR_INFO_ACTIVE_ARRAY_SIZE)
         maxAfRegions = characteristics.get(CameraCharacteristics.CONTROL_MAX_REGIONS_AF) ?: 0
         maxAeRegions = characteristics.get(CameraCharacteristics.CONTROL_MAX_REGIONS_AE) ?: 0
+        if (maxAeRegions > 0 && activeArraySize != null &&
+            CaptureRequest.CONTROL_AE_REGIONS in characteristics.availableCaptureRequestKeys &&
+            CaptureRequest.STATISTICS_FACE_DETECT_MODE in characteristics.availableCaptureRequestKeys
+        ) {
+            val modes = characteristics[CameraCharacteristics.STATISTICS_INFO_AVAILABLE_FACE_DETECT_MODES]
+            faceDetectionMode = modes?.firstOrNull { it == CaptureRequest.STATISTICS_FACE_DETECT_MODE_SIMPLE }
+                ?: modes?.firstOrNull { it == CaptureRequest.STATISTICS_FACE_DETECT_MODE_FULL }
+        }
         val afModes = characteristics.get(CameraCharacteristics.CONTROL_AF_AVAILABLE_MODES)
         supportsContinuousVideoAf = afModes != null && CameraCharacteristics.CONTROL_AF_MODE_CONTINUOUS_VIDEO in afModes
         supportsAutoAf = afModes != null && CameraCharacteristics.CONTROL_AF_MODE_AUTO in afModes
@@ -1248,8 +1268,9 @@ class MediaStreamer(
         builder.addTarget(targetSurface)
 
         cameraCharacteristics?.let { caps ->
-            // FAST processing is designed to preserve the camera's real-time frame rate.
-            fun applyMode(key: CaptureRequest.Key<Int>, modes: IntArray?, value: Int) {
+            val quality = tuning.profile == CaptureTuning.Profile.QUALITY
+            fun applyMode(key: CaptureRequest.Key<Int>, modes: IntArray?, default: Int, preferred: Int = default) {
+                val value = if (quality && modes?.contains(preferred) == true) preferred else default
                 if (modes?.contains(value) == true && key in caps.availableCaptureRequestKeys.orEmpty()) {
                     builder.set(key, value)
                 }
@@ -1262,11 +1283,14 @@ class MediaStreamer(
                 caps[CameraCharacteristics.CONTROL_AE_AVAILABLE_ANTIBANDING_MODES],
                 CaptureRequest.CONTROL_AE_ANTIBANDING_MODE_AUTO)
             applyMode(CaptureRequest.NOISE_REDUCTION_MODE, caps[CameraCharacteristics.NOISE_REDUCTION_AVAILABLE_NOISE_REDUCTION_MODES],
-                CaptureRequest.NOISE_REDUCTION_MODE_FAST)
+                CaptureRequest.NOISE_REDUCTION_MODE_FAST, CaptureRequest.NOISE_REDUCTION_MODE_HIGH_QUALITY)
             applyMode(CaptureRequest.EDGE_MODE, caps[CameraCharacteristics.EDGE_AVAILABLE_EDGE_MODES],
-                CaptureRequest.EDGE_MODE_FAST)
+                CaptureRequest.EDGE_MODE_FAST, CaptureRequest.EDGE_MODE_OFF)
             applyMode(CaptureRequest.TONEMAP_MODE, caps[CameraCharacteristics.TONEMAP_AVAILABLE_TONE_MAP_MODES],
-                CaptureRequest.TONEMAP_MODE_FAST)
+                CaptureRequest.TONEMAP_MODE_FAST, CaptureRequest.TONEMAP_MODE_HIGH_QUALITY)
+            if (tuning.profile != CaptureTuning.Profile.BASELINE) {
+                faceDetectionMode?.let { builder.set(CaptureRequest.STATISTICS_FACE_DETECT_MODE, it) }
+            }
             applyMode(CaptureRequest.COLOR_CORRECTION_ABERRATION_MODE,
                 caps[CameraCharacteristics.COLOR_CORRECTION_AVAILABLE_ABERRATION_MODES],
                 CaptureRequest.COLOR_CORRECTION_ABERRATION_MODE_FAST)
@@ -1323,6 +1347,11 @@ class MediaStreamer(
         }
         if (aeRegions != null && maxAeRegions > 0) {
             builder.set(CaptureRequest.CONTROL_AE_REGIONS, aeRegions)
+        } else if (!locked && !useManualAf && afRegions == null) {
+            tuning.face?.let { box ->
+                val region = MeteringRectangle(Rect(box.left, box.top, box.right, box.bottom), 750)
+                builder.set(CaptureRequest.CONTROL_AE_REGIONS, arrayOf(region))
+            }
         }
 
         if (triggerAfStart && supportsAutoAf) {
@@ -1333,6 +1362,65 @@ class MediaStreamer(
         return builder
     }
 
+    private val captureCallback = object : CameraCaptureSession.CaptureCallback() {
+        override fun onCaptureCompleted(
+            session: CameraCaptureSession, request: CaptureRequest, result: TotalCaptureResult,
+        ) {
+            if (stopped.get() || session !== captureSession) return
+            val ns = result[CaptureResult.SENSOR_TIMESTAMP] ?: return
+            if (tuning.onFrame(ns)) {
+                if (tuning.profile == CaptureTuning.Profile.BASELINE) lightTarget = null
+                Log.w(TAG, "Camera below ${config.fps} fps target, switching to ${tuning.profile}")
+                applyRepeatingRequest()
+                return
+            }
+            if (faceDetectionMode == null || tuning.profile == CaptureTuning.Profile.BASELINE ||
+                ns - lastLightSample < 90_000_000L) return
+            lastLightSample = ns
+            val active = activeArraySize ?: return
+            // Camera2 reports face bounds and AE regions in the same sensor coordinate system.
+            val face = result[CaptureResult.STATISTICS_FACES]
+                ?.filter { it.score >= 50 }
+                ?.maxByOrNull { it.bounds.width() * it.bounds.height() }
+            val box = face?.let {
+                val r = Rect(it.bounds)
+                if (!r.intersect(active) || r.isEmpty) null
+                else CaptureTuning.Box(r.left, r.top, r.right, r.bottom)
+            }
+            if (box != null) {
+                val crop = result[CaptureResult.SCALER_CROP_REGION] ?: active
+                lightTarget = FaceLight.project(box, CaptureTuning.Box(crop.left, crop.top, crop.right, crop.bottom),
+                    cameraWidth, cameraHeight)
+                lastLightSeen = ns
+            } else if (ns - lastLightSeen > 250_000_000L) {
+                lightTarget = null
+            }
+            if (tuning.shouldSample(ns) && tuning.updateFace(ns, box) && synchronized(controlLock) {
+                    !aeAfLocked && activeAeRegions == null && activeAfRegions == null && !manualAfMode
+                }
+            ) applyRepeatingRequest()
+        }
+    }
+
+    private fun submitRepeating(
+        session: CameraCaptureSession, device: CameraDevice, surface: Surface, handler: Handler,
+    ) {
+        while (true) {
+            try {
+                val request = buildCaptureRequest(device, surface, triggerAfStart = false).build()
+                val callback = captureCallback.takeUnless { tuning.profile == CaptureTuning.Profile.BASELINE }
+                session.setRepeatingRequest(request, callback, handler)
+                return
+            } catch (e: IllegalArgumentException) {
+                // Some HALs advertise modes that cannot be combined for a given stream.
+                if (tuning.profile == CaptureTuning.Profile.BASELINE) throw e
+                tuning.degrade()
+                if (tuning.profile == CaptureTuning.Profile.BASELINE) lightTarget = null
+                Log.w(TAG, "Camera rejected request, retrying with ${tuning.profile}", e)
+            }
+        }
+    }
+
     private fun applyRepeatingRequest() {
         val device = cameraDevice ?: return
         val session = captureSession ?: return
@@ -1340,8 +1428,7 @@ class MediaStreamer(
         val handler = cameraHandler ?: return
         if (stopped.get()) return
         try {
-            val request = buildCaptureRequest(device, surface, triggerAfStart = false).build()
-            session.setRepeatingRequest(request, null, handler)
+            submitRepeating(session, device, surface, handler)
         } catch (e: Exception) {
             Log.w(TAG, "Failed to update repeating capture request: ${e.message}")
         }
@@ -1389,8 +1476,7 @@ class MediaStreamer(
 
         try {
             // Update repeating request with AF_TRIGGER_IDLE first so AF never stalls repeating captures.
-            val repeating = buildCaptureRequest(device, surface, triggerAfStart = false).build()
-            session.setRepeatingRequest(repeating, null, handler)
+            submitRepeating(session, device, surface, handler)
             if (supportsAutoAf && maxAfRegions > 0) {
                 val trigger = buildCaptureRequest(device, surface, triggerAfStart = true).build()
                 session.capture(trigger, null, handler)
@@ -1450,27 +1536,24 @@ class MediaStreamer(
         check(EGL14.eglMakeCurrent(display, surf, surf, ctx)) { "eglMakeCurrent failed" }
 
         // Compile shader program.
-        val vShader = compileShader(GLES20.GL_VERTEX_SHADER, VERTEX_SHADER)
-        val fShader = compileShader(GLES20.GL_FRAGMENT_SHADER, FRAGMENT_SHADER)
-        val program = GLES20.glCreateProgram()
-        check(program != 0) { "glCreateProgram failed" }
-        GLES20.glAttachShader(program, vShader)
-        GLES20.glAttachShader(program, fShader)
-        GLES20.glLinkProgram(program)
-        val linkStatus = IntArray(1)
-        GLES20.glGetProgramiv(program, GLES20.GL_LINK_STATUS, linkStatus, 0)
-        check(linkStatus[0] == GLES20.GL_TRUE) {
-            val log = GLES20.glGetProgramInfoLog(program)
-            GLES20.glDeleteProgram(program)
-            "Shader link failed: $log"
+        val program = linkProgram(VERTEX_SHADER, FRAGMENT_SHADER)
+        uCorrection = GLES20.glGetUniformLocation(program, "uCorrection")
+        uAdaptive = GLES20.glGetUniformLocation(program, "uAdaptive")
+        val analysis = AdaptiveColor()
+        try {
+            analysis.initialize(::linkProgram)
+            adaptiveColor = analysis
+            Log.i(TAG, "Adaptive color ready")
+        } catch (e: IllegalStateException) {
+            analysis.release()
+            Log.w(TAG, "Adaptive color unavailable, using fixed Balanced curve", e)
         }
-        GLES20.glDeleteShader(vShader)
-        GLES20.glDeleteShader(fShader)
-
         glProgram = program
         uMvpHandle = GLES20.glGetUniformLocation(program, "uMVPMatrix")
         uStHandle = GLES20.glGetUniformLocation(program, "uSTMatrix")
         uCropHandle = GLES20.glGetUniformLocation(program, "uCropMatrix")
+        uFaceHandle = GLES20.glGetUniformLocation(program, "uFace")
+        uFillHandle = GLES20.glGetUniformLocation(program, "uFill")
         uTexelSizeHandle = GLES20.glGetUniformLocation(program, "uTexelSize")
         uLookModeHandle = GLES20.glGetUniformLocation(program, "uLookMode")
         uLookIntensityHandle = GLES20.glGetUniformLocation(program, "uLookIntensity")
@@ -1543,6 +1626,11 @@ class MediaStreamer(
         GLES20.glUniformMatrix4fv(uCropHandle, 1, false, cropMatrix, 0)
 
         val effectiveLook = if (bypassLook) StudioLook.Params() else lookParams.clamped()
+        val analysis = adaptiveColor
+        GLES20.glUniform1i(uAdaptive, if (analysis != null) 1 else 0)
+        if (analysis != null) analysis.bind(uCorrection) else GLES20.glUniform1i(uCorrection, 1)
+        GLES20.glUniform4f(uFaceHandle, faceLight.x, faceLight.y, faceLight.width, faceLight.height)
+        GLES20.glUniform1f(uFillHandle, faceLight.strength)
         if (uTexelSizeHandle >= 0) {
             val tx = if (cameraWidth > 0) 1f / cameraWidth.toFloat() else 1f / 1920f
             val ty = if (cameraHeight > 0) 1f / cameraHeight.toFloat() else 1f / 1080f
@@ -1583,6 +1671,7 @@ class MediaStreamer(
         }
         try {
             tex.updateTexImage()
+            faceLight.advance(lightTarget)
             tex.getTransformMatrix(stMatrix)
 
             if (!loggedVideoInit) {
@@ -1594,6 +1683,17 @@ class MediaStreamer(
             }
 
             updateTransformIfNeededLocked(outW, outH)
+
+            if (lookParams.preset == StudioLook.Preset.BALANCED) {
+                val torch: Boolean
+                val locked: Boolean
+                synchronized(controlLock) {
+                    torch = torchEnabled
+                    locked = aeAfLocked
+                }
+                adaptiveColor?.update(SystemClock.elapsedRealtimeNanos(), oesTextureId, QUAD_VERTICES,
+                    lightTarget, torch, locked)
+            }
 
             // 1. Render to hardware encoder EGLSurface (never apply local Compare bypass to outgoing video).
             GLES20.glViewport(0, 0, outW, outH)
@@ -1693,6 +1793,8 @@ class MediaStreamer(
 
         if (eglDisplay != EGL14.EGL_NO_DISPLAY) {
             try {
+                adaptiveColor?.release()
+                adaptiveColor = null
                 if (oesTextureId != 0) {
                     GLES20.glDeleteTextures(1, intArrayOf(oesTextureId), 0)
                     oesTextureId = 0
@@ -2038,6 +2140,27 @@ class MediaStreamer(
         }
     }
 
+    private fun linkProgram(vertex: String, fragment: String): Int {
+        val vShader = compileShader(GLES20.GL_VERTEX_SHADER, vertex)
+        val fShader = compileShader(GLES20.GL_FRAGMENT_SHADER, fragment)
+        val program = GLES20.glCreateProgram()
+        check(program != 0) { "glCreateProgram failed" }
+        GLES20.glAttachShader(program, vShader)
+        GLES20.glAttachShader(program, fShader)
+        GLES20.glLinkProgram(program)
+        val linkStatus = IntArray(1)
+        GLES20.glGetProgramiv(program, GLES20.GL_LINK_STATUS, linkStatus, 0)
+        check(linkStatus[0] == GLES20.GL_TRUE) {
+            val log = GLES20.glGetProgramInfoLog(program)
+            GLES20.glDeleteProgram(program)
+            "Shader link failed: $log"
+        }
+        GLES20.glDeleteShader(vShader)
+        GLES20.glDeleteShader(fShader)
+
+        return program
+    }
+
     private fun compileShader(type: Int, source: String): Int {
         val shader = GLES20.glCreateShader(type)
         check(shader != 0) { "glCreateShader failed for type $type" }
@@ -2179,6 +2302,10 @@ class MediaStreamer(
             varying vec2 vOutTexCoord;
             uniform samplerExternalOES sTexture;
             uniform vec2 uTexelSize;
+            uniform sampler2D uCorrection;
+            uniform bool uAdaptive;
+            uniform vec4 uFace;
+            uniform float uFill;
             uniform int uLookMode;
             uniform float uLookIntensity;
             uniform float uBrightness;
@@ -2214,18 +2341,9 @@ class MediaStreamer(
                 float builtinVignette = 0.0;
 
                 if (uLookMode == 1) {
-                    // Clean: subtle 4-tap unsharp mask, gentle shadow lift, soft S-curve, mild saturation
-                    vec2 stepUv = uTexelSize * 1.25;
-                    vec3 n0 = texture2D(sTexture, vTexCoord + vec2(stepUv.x, 0.0)).rgb;
-                    vec3 n1 = texture2D(sTexture, vTexCoord - vec2(stepUv.x, 0.0)).rgb;
-                    vec3 n2 = texture2D(sTexture, vTexCoord + vec2(0.0, stepUv.y)).rgb;
-                    vec3 n3 = texture2D(sTexture, vTexCoord - vec2(0.0, stepUv.y)).rgb;
-                    vec3 avg = (n0 + n1 + n2 + n3) * 0.25;
-                    vec3 detail = clamp((base - avg) * 0.22, vec3(-0.06), vec3(0.06));
-                    styled = clamp(base + detail, 0.0, 1.0);
-                    styled = styled + vec3(0.015) * (1.0 - styled);
-                    styled = applyContrast(styled, 0.08);
-                    styled = applySaturation(styled, 1.06);
+                    // Avoid re-sharpening sensor noise or boosting warm skin tones.
+                    float l = calcLuma(base);
+                    styled = base + vec3(0.045 * l * (1.0 - l));
                 } else if (uLookMode == 2) {
                     // Soft Skin: skin-tone-weighted 5-tap edge-preserving smoothing
                     vec2 stepUv = uTexelSize * 2.0;
@@ -2279,13 +2397,30 @@ class MediaStreamer(
                     styled = styled * 0.978 + vec3(0.022);
                     builtinVignette = 0.24;
                 } else if (uLookMode == 6) {
-                    // Luminance-only tone adjustment keeps neutrals and skin hue intact.
-                    // Lift lower midtones and ease highlight contrast without clipping.
-                    float l = dot(base, vec3(0.2126, 0.7152, 0.0722));
-                    float lift = 0.075 * sqrt(l) * (1.0 - l) * (1.0 - l);
-                    float shoulder = 0.035 * smoothstep(0.60, 1.0, l);
-                    float chroma = 1.04 - 0.09 * smoothstep(0.60, 1.0, l);
-                    styled = vec3(l + lift - shoulder) + (base - vec3(l)) * chroma;
+                    vec2 delta = (vTexCoord - uFace.xy) / max(uFace.zw, vec2(0.001));
+                    float face = uFill * (1.0 - smoothstep(0.10, 0.90, dot(delta, delta)));
+                    vec3 corrected = base;
+                    float amount = 0.90;
+                    if (uAdaptive) {
+                        vec3 scene = texture2D(uCorrection, vec2(0.25, 0.5)).rgb;
+                        vec4 subject = texture2D(uCorrection, vec2(0.75, 0.5));
+                        vec3 gains = (scene - 0.5) * 0.5 + face * (subject.rgb - 0.5) * 0.5;
+                        float protect = 1.0 - smoothstep(0.75, 1.0, calcLuma(base));
+                        corrected *= 1.0 + clamp(gains, vec3(-0.20), vec3(0.23)) * protect;
+                        // Give dim faces more fill while preserving contrast on lit faces.
+                        amount = subject.a * (1.0 + 0.60 * subject.a);
+                    }
+                    float l = dot(corrected, vec3(0.2126, 0.7152, 0.0722));
+                    float lift = 0.48 * l * (1.0 - l) * (1.0 - l);
+                    float shoulder = 0.055 * smoothstep(0.58, 1.0, l);
+                    float redExcess = corrected.r - max(corrected.g, corrected.b);
+                    float chroma = 1.0 - 0.20 * smoothstep(0.04, 0.32, redExcess);
+                    float fill = face * amount * l * (1.0 - l) * (1.0 - l);
+                    fill *= smoothstep(0.025, 0.14, l);
+                    float tone = l + lift - shoulder + fill;
+                    styled = vec3(tone) + (corrected - vec3(l)) * chroma * (1.0 + 0.12 * face);
+                    float spill = max(0.0, min(corrected.r, corrected.b) - corrected.g);
+                    styled += vec3(-0.22, 0.20, -0.22) * spill;
                 } else if (uLookMode == 5) {
                     // B&W: balanced luminance, crisp S-curve, subtle warm silver-halide tint
                     float l = calcLuma(base);

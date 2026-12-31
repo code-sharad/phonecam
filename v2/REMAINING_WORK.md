@@ -66,7 +66,7 @@ Single consolidated checklist of everything left to ship PhoneCam v2 to producti
   - [ ] Live `0° <-> 180°` and `90° <-> 270°` rotation works during recording; cross-parity rotation is blocked during recording and restarts cleanly during preview.
   - [ ] Disconnecting Wi-Fi or killing the phone app cleanly reverts both UI preview and `/dev/videoN` to standby and finalizes any active recording.
   - [ ] Re-launch persists `preferences.json` and resets `MonitorMode::Listen` back to `Meter`.
-- [ ] Add Android **in-app release build** verification with real release keystore secrets (so `release.yml` ships `app-release.apk` instead of `app-debug.apk`).
+- [ ] Verify the release-signed Android app on a physical phone, including installing an update signed with the same key.
 - [ ] Long-duration soak test (30+ minutes continuous 1080p30 HEVC + audio): monitor RSS memory, fd count, A/V drift, thermal throttling, and reconnection stability.
 
 ---
@@ -74,7 +74,7 @@ Single consolidated checklist of everything left to ship PhoneCam v2 to producti
 ## 4. Hosted CI, Release Signing & Installers
 - [ ] Push branch and verify GitHub Actions [ci.yml](../.github/workflows/ci.yml) `rust-v2` matrix passes on both `ubuntu-latest` and `windows-latest` (confirm `choco install ffmpeg` + Rune MSVC build + `cargo clippy --workspace --all-targets -- -D warnings`).
 - [ ] Add Windows driver build job (manual dispatch / release tag) on a Windows runner with WDK + signing secrets.
-- [ ] Configure GitHub Secrets for Android release signing (`PHONECAM_KEYSTORE_BASE64`, `PHONECAM_KEYSTORE_PASSWORD`, `PHONECAM_KEY_ALIAS`, `PHONECAM_KEY_PASSWORD`) and verify [release.yml](../.github/workflows/release.yml) produces signed `app-release.apk`.
+- [x] Configure GitHub secrets for Android release signing and verify the APK certificate in [release.yml](../.github/workflows/release.yml) before publishing `phonecam-companion.apk`.
 - [x] Build portable v2 preview archives with Rust dependency SBOMs and SHA-256 checksums.
 - [ ] Build native installers / packages:
   - [ ] **Windows 11:** WiX or NSIS installer bundling `phonecam-ui.exe`, `phonecam-v2.exe`, `PhoneCamMfSource.dll`, and signed `PhoneCamVirtualAudioDriver` (`.inf`/`.cat`/`.sys`).

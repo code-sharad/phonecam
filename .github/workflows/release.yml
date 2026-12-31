@@ -47,32 +47,39 @@ jobs:
         run: |
           yes | "${ANDROID_HOME}/cmdline-tools/latest/bin/sdkmanager" \
             "platforms;android-35" "build-tools;35.0.0" > /dev/null
-      - name: Build debug APK
-        run: ./gradlew --no-daemon testDebugUnitTest assembleDebug
-      - name: Build signed release APK (when secrets are configured)
-        if: ${{ env.HAS_KEYSTORE == 'true' }}
+      - name: Test, build, and verify signed release APK
+        shell: bash
         env:
-          HAS_KEYSTORE: ${{ secrets.PHONECAM_KEYSTORE_BASE64 != '' }}
           PHONECAM_KEYSTORE_BASE64: ${{ secrets.PHONECAM_KEYSTORE_BASE64 }}
           PHONECAM_KEYSTORE_PASSWORD: ${{ secrets.PHONECAM_KEYSTORE_PASSWORD }}
           PHONECAM_KEY_ALIAS: ${{ secrets.PHONECAM_KEY_ALIAS }}
           PHONECAM_KEY_PASSWORD: ${{ secrets.PHONECAM_KEY_PASSWORD }}
+          PHONECAM_SIGNER_SHA256: ${{ vars.PHONECAM_SIGNER_SHA256 }}
         run: |
-          keystore="$RUNNER_TEMP/phonecam-release.jks"
+          : "${PHONECAM_KEYSTORE_BASE64:?Missing Android release keystore}"
+          : "${PHONECAM_KEYSTORE_PASSWORD:?Missing Android keystore password}"
+          : "${PHONECAM_KEY_ALIAS:?Missing Android signing key alias}"
+          : "${PHONECAM_KEY_PASSWORD:?Missing Android signing key password}"
+          : "${PHONECAM_SIGNER_SHA256:?Missing expected Android signing certificate fingerprint}"
+          umask 077
+          keystore="$(mktemp "$RUNNER_TEMP/phonecam-release.XXXXXXXX.p12")"
           trap 'rm -f "$keystore"' EXIT
-          echo "$PHONECAM_KEYSTORE_BASE64" | base64 -d > "$keystore"
-          PHONECAM_KEYSTORE_PATH="$keystore" ./gradlew --no-daemon assembleRelease
-      - name: Upload debug APK
-        uses: actions/upload-artifact@v4
-        with:
-          name: phonecam-companion-debug-apk
-          path: android/app/build/outputs/apk/debug/app-debug.apk
-      - name: Upload release APK (if built)
+          printf '%s' "$PHONECAM_KEYSTORE_BASE64" | base64 -d > "$keystore"
+          unset PHONECAM_KEYSTORE_BASE64
+          PHONECAM_KEYSTORE_PATH="$keystore" ./gradlew --no-daemon testDebugUnitTest assembleRelease
+          apk=app/build/outputs/apk/release/app-release.apk
+          details="$("${ANDROID_HOME}/build-tools/35.0.0/apksigner" verify --print-certs "$apk")"
+          fingerprint="$(sed -n 's/^Signer #[0-9]* certificate SHA-256 digest: //p' <<< "$details")"
+          if [[ "$fingerprint" != "$PHONECAM_SIGNER_SHA256" ]]; then
+            echo "::error::Android APK signer differs from the configured release certificate."
+            exit 1
+          fi
+      - name: Upload signed APK
         uses: actions/upload-artifact@v4
         with:
           name: phonecam-companion-release-apk
           path: android/app/build/outputs/apk/release/app-release.apk
-          if-no-files-found: ignore
+          if-no-files-found: error
 
   linux-bundle:
     name: Package Linux x86_64 Bundle
@@ -114,11 +121,6 @@ jobs:
       - name: Mark WebRTC helper executable
         run: chmod +x desktop/native/phonecam-webrtc
       - uses: actions/download-artifact@v4
-        with:
-          name: phonecam-companion-debug-apk
-          path: android/app/build/outputs/apk/debug
-      - uses: actions/download-artifact@v4
-        continue-on-error: true
         with:
           name: phonecam-companion-release-apk
           path: android/app/build/outputs/apk/release
@@ -187,19 +189,11 @@ jobs:
           path: release-assets
       - uses: actions/download-artifact@v4
         with:
-          name: phonecam-companion-debug-apk
-          path: release-assets-debug
-      - uses: actions/download-artifact@v4
-        continue-on-error: true
-        with:
           name: phonecam-companion-release-apk
           path: release-assets-release
       - name: Collect assets and SHA-256 checksums
         run: |
-          cp release-assets-debug/app-debug.apk release-assets/phonecam-companion-debug.apk
-          if [[ -f release-assets-release/app-release.apk ]]; then
-            cp release-assets-release/app-release.apk release-assets/phonecam-companion-release.apk
-          fi
+          cp release-assets-release/app-release.apk release-assets/phonecam-companion.apk
           rm -f release-assets/*.sha256
           (cd release-assets && sha256sum * > SHA256SUMS.txt)
       - name: Attest release assets
@@ -214,7 +208,7 @@ jobs:
             The separate v2 archives are developer previews. Windows preview and
             recording use the Android Companion over Wi-Fi. Windows system camera
             and microphone integration is still in development.
-            A debug Android APK is included for testing. APKs signed with a
-            different key require an uninstall and re-pairing before use.
+            The Android Companion is release-signed. If you installed an older
+            debug APK, uninstall it before installing this APK, then pair again.
             Verify downloads with SHA256SUMS.txt or GitHub artifact attestations.
           files: release-assets/*

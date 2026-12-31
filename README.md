@@ -126,17 +126,17 @@ Install runtime dependencies listed in [docs/setup-linux.md](docs/setup-linux.md
 
 ### 2. Android Companion App
 
-Download **`phonecam-companion-debug.apk`** directly on your phone from [GitHub Releases](https://github.com/code-sharad/phonecam/releases/latest) and install it.
+Download [`phonecam-companion.apk`](https://github.com/code-sharad/phonecam/releases/latest/download/phonecam-companion.apk) on your phone and open it to install.
 
 Or, if your phone is connected via USB with debugging enabled:
 
 ```bash
-adb install -r ~/.local/opt/phonecam/android/phonecam-companion-debug.apk
+adb install -r ~/.local/opt/phonecam/android/phonecam-companion.apk
 ```
 
 After installing, you can turn USB debugging off completely when using **Companion** mode.
 
-> **Note:** Until release signing secrets are configured, GitHub Releases ship the debug APK. Always keep the same signing key across upgrades when building your own release APK (see [android/README.md](android/README.md)) so app-private mTLS pairings remain intact.
+If you installed an older debug APK, uninstall it before installing the signed release and pair your desktop again. Later releases signed with the same key can update in place.
 
 ---
 

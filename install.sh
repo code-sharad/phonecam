@@ -321,12 +321,16 @@ case ":$PATH:" in
     *":$BIN_DIR:"*) ;;
     *) printf '\n  Note: add %s to your PATH to run '\''phonecam'\'' directly from a terminal.\n' "$BIN_DIR" ;;
 esac
+companion_apk=phonecam-companion.apk
+if [[ ! -f "$INSTALL_DIR/android/$companion_apk" && -f "$INSTALL_DIR/android/phonecam-companion-debug.apk" ]]; then
+    companion_apk=phonecam-companion-debug.apk
+fi
 cat <<EOF
 
 Next steps:
   1. Install the Android Companion app on your phone (Android 12+):
        Download: $releases_page
-       (or via USB: adb install -r "$INSTALL_DIR/android/phonecam-companion-debug.apk")
+       (or via USB: adb install -r "$INSTALL_DIR/android/$companion_apk")
   2. Open PhoneCam Companion on the phone -> Start listening -> Pair laptop.
   3. Launch PhoneCam on Linux -> Connect -> Companion -> Show QR code and scan it.
   4. Virtual webcam (PhoneCam) and virtual microphone (PhoneCam Mic) are enabled

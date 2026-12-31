@@ -28,6 +28,21 @@ cd android
 adb install -r app/build/outputs/apk/debug/app-debug.apk
 ```
 
+## Release signing
+
+GitHub Releases publishes `phonecam-companion.apk` from the signed Android
+release build. The release workflow checks the APK against the certificate
+SHA-256 fingerprint in the repository variable `PHONECAM_SIGNER_SHA256`.
+It reads the keystore, passwords, and alias from the repository's
+`PHONECAM_KEYSTORE_BASE64`, `PHONECAM_KEYSTORE_PASSWORD`,
+`PHONECAM_KEY_ALIAS`, and `PHONECAM_KEY_PASSWORD` secrets.
+
+Reuse the existing keystore for future releases and keep a secure backup
+with access to its password. To build the release APK locally, provide
+`PHONECAM_KEYSTORE_PATH` and the three signing credentials as environment
+variables, run `./gradlew assembleRelease`, and check the certificate with
+`apksigner verify --print-certs app/build/outputs/apk/release/app-release.apk`.
+
 ## Live camera processing
 
 The recording request prefers high-quality noise reduction and tone mapping and disables

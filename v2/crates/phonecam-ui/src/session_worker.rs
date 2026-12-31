@@ -4,11 +4,9 @@
 //! connect -> decode -> virtual-device -> record -> standby-reset pipeline
 //! is directly testable over a loopback mTLS mock phone server.
 
-use phonecam_core::{
-    PairedStore, Preferences, SessionEvent, SessionPhase, SessionState, VideoCanvasConfig,
-};
 #[cfg(target_os = "linux")]
-use phonecam_core::{VirtualCameraBackend, VirtualMicBackend};
+use phonecam_core::{VideoCanvasConfig, VirtualCameraBackend, VirtualMicBackend};
+use phonecam_core::{PairedStore, Preferences, SessionEvent, SessionPhase, SessionState};
 use phonecam_media::{
     AudioDecoder, Mp4Recorder, VideoDecoder, make_standby_yuyv, yuyv_to_rgba_scaled,
 };
@@ -19,7 +17,9 @@ use phonecam_transport::{Identity, StartedStream, connect_first_paired};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
+#[cfg(any(target_os = "linux", test))]
+use std::sync::Mutex;
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 

@@ -6,6 +6,7 @@ from pathlib import Path
 import shutil
 import subprocess
 import tempfile
+import zipfile
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -14,6 +15,21 @@ TARGETS = {
     "x86_64-pc-windows-msvc": ("windows-x86_64", ".exe", "zip"),
 }
 PACKAGES = {"phonecam-cli": "phonecam-v2", "phonecam-ui": "phonecam-ui"}
+
+
+def make_archive(stage, archive_format):
+    if archive_format == "zip":
+        path = stage.with_suffix(".zip")
+        # Cargo registry archives can give notices a Unix epoch timestamp.
+        # Clamp those timestamps to the range that ZIP can represent.
+        with zipfile.ZipFile(
+            path, "w", compression=zipfile.ZIP_DEFLATED, strict_timestamps=False
+        ) as archive:
+            for file in sorted(stage.rglob("*")):
+                if file.is_file():
+                    archive.write(file, file.relative_to(stage.parent))
+        return path
+    return Path(shutil.make_archive(str(stage), archive_format, stage.parent, stage.name))
 
 
 def write_dependency_inventory(stage, metadata):
@@ -115,7 +131,7 @@ def main():
         for path in (ROOT / "LICENSE", ROOT / "NOTICE", workspace / "README.md"):
             shutil.copy2(path, stage)
         write_dependency_inventory(stage, metadata)
-        archive = Path(shutil.make_archive(str(Path(temp) / archive_name), archive_format, temp, stage.name))
+        archive = make_archive(stage, archive_format)
         output = dist / archive.name
         archive.replace(output)
         print(output)

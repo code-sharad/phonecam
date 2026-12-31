@@ -1,8 +1,7 @@
 use clap::{Parser, Subcommand, ValueEnum};
-use phonecam_core::{
-    CheckStatus, PairedStore, PlatformBackend, Preferences, VideoCanvasConfig,
-    VirtualCameraBackend, VirtualMicBackend,
-};
+#[cfg(target_os = "linux")]
+use phonecam_core::{VideoCanvasConfig, VirtualCameraBackend, VirtualMicBackend};
+use phonecam_core::{CheckStatus, PairedStore, PlatformBackend, Preferences};
 use phonecam_media::{AudioDecoder, Mp4Recorder, VideoDecoder};
 use phonecam_proto::{
     CtrlMessage, DEFAULT_PORT, Frame, HEARTBEAT_INTERVAL_MS, Lens, MsgType, Quality, StreamMode,
@@ -567,16 +566,16 @@ fn main() -> ExitCode {
                 cam.stop();
                 mic.stop();
                 println!("stopped");
+                ExitCode::SUCCESS
             }
             #[cfg(not(target_os = "linux"))]
             {
                 let _ = (cw, ch, seconds, stop_flag);
                 eprintln!(
-                    "standby virtual devices are implemented on Linux; Windows 11 backend is Phase 3"
+                    "standby virtual devices are currently available on Linux"
                 );
-                return ExitCode::FAILURE;
+                ExitCode::FAILURE
             }
-            ExitCode::SUCCESS
         }
         Command::Probe { addr } => {
             let tls_dir = platform.state_dir().join("tls");

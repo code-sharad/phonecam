@@ -117,6 +117,11 @@ jobs:
         with:
           name: phonecam-companion-debug-apk
           path: android/app/build/outputs/apk/debug
+      - uses: actions/download-artifact@v4
+        continue-on-error: true
+        with:
+          name: phonecam-companion-release-apk
+          path: android/app/build/outputs/apk/release
       - name: Fetch Blood packages, build native client, Blood UI, and bundle
         env:
           PHONECAM_IN_BUILD: "1"
@@ -134,10 +139,37 @@ jobs:
             dist/PhoneCam-standalone-x86_64.tar.gz
             dist/PhoneCam-standalone-x86_64.tar.gz.sha256
 
+  v2-preview:
+    name: Package Rust Preview (${{ matrix.platform }})
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-24.04
+            platform: linux-x86_64
+            target: x86_64-unknown-linux-gnu
+          - os: windows-latest
+            platform: windows-x86_64
+            target: x86_64-pc-windows-msvc
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+      - name: Build and package v2
+        run: python v2/package.py ${{ matrix.target }}
+      - uses: actions/upload-artifact@v4
+        with:
+          name: phonecam-preview-${{ matrix.platform }}
+          path: dist/PhoneCam-v2-preview-*
+          if-no-files-found: error
+
   publish:
     name: Publish GitHub Release
     if: startsWith(github.ref, 'refs/tags/v')
-    needs: [linux-bundle, android]
+    needs: [linux-bundle, android, v2-preview]
     runs-on: ubuntu-latest
     permissions:
       contents: write
@@ -145,6 +177,11 @@ jobs:
       - uses: actions/download-artifact@v4
         with:
           name: phonecam-linux-bundle
+          path: release-assets
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: phonecam-preview-*
+          merge-multiple: true
           path: release-assets
       - uses: actions/download-artifact@v4
         with:
@@ -166,4 +203,11 @@ jobs:
       - uses: softprops/action-gh-release@v2
         with:
           generate_release_notes: true
+          body: |
+            The standalone Linux bundle is the main desktop release.
+            The separate v2 archives are developer previews. Windows preview and
+            recording use the Android Companion over Wi-Fi. Windows system camera
+            and microphone integration is still in development.
+            A debug Android APK is included for testing. APKs signed with a
+            different key require an uninstall and re-pairing before use.
           files: release-assets/*

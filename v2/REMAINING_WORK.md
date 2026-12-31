@@ -24,7 +24,7 @@ Single consolidated checklist of everything left to ship PhoneCam v2 to producti
 - [ ] Register in user mode via `IMFCreateVirtualCamera` with `MFVirtualCameraType_SoftwareCameraSource` and `MFVirtualCameraAccess_CurrentUser` (no kernel driver, no test-signing).
 - [ ] Map named shared-memory section `Local\PhoneCamVirtualCamFrameV1` (define fixed header: magic, version, width, height, stride, seq counter, timestamp, YUY2 payload bytes; double-buffered or seqlock).
 - [ ] Link COM activation & shared-memory writer in [vcam.rs](crates/phonecam-platform-windows/src/vcam.rs) (`WindowsVirtualCam::start`, `push_yuyv_frame`, `stop`).
-- [ ] Replace `powershell` fallback in `WindowsPlatform::current_os_build()` ([lib.rs](crates/phonecam-platform-windows/src/lib.rs)) with `RtlGetVersion` or `RegGetValueW` for instant, zero-subprocess build detection.
+- [x] Read the Windows build from the registry with `RegGetValueW`.
 - [ ] Authenticode-sign `PhoneCamMfSource.dll`, `phonecam-ui.exe`, and `phonecam-v2.exe`.
 - [ ] Verify discovery & live streaming in: **Windows Camera app**, **OBS**, **Isocast** (if available on Windows), **Chrome**, **Edge**, **Firefox**, **Discord**, **Zoom**, **Teams**.
 
@@ -48,7 +48,7 @@ Single consolidated checklist of everything left to ship PhoneCam v2 to producti
 ## 3. Real Android Phone End-to-End Verification
 **Blocker:** Phone was unreachable at `10.48.30.116:42100` during offline build/verification.
 
-- [ ] Keep existing uncommitted `android/` edits (`AdaptiveColor.kt`, `CaptureTuning.kt`, `FaceLight.kt`, `MediaStreamer.kt`, `README.md`, and tests) reviewed and committed separately from `v2/`.
+- [x] Commit the Android capture tuning and tests separately from the Rust desktop preview.
 - [ ] Run live CLI verification against a real phone on the same Wi-Fi/hotspot:
   ```bash
   cd v2
@@ -74,11 +74,13 @@ Single consolidated checklist of everything left to ship PhoneCam v2 to producti
 ## 4. Hosted CI, Release Signing & Installers
 - [ ] Push branch and verify GitHub Actions [ci.yml](../.github/workflows/ci.yml) `rust-v2` matrix passes on both `ubuntu-latest` and `windows-latest` (confirm `choco install ffmpeg` + Rune MSVC build + `cargo clippy --workspace --all-targets -- -D warnings`).
 - [ ] Add Windows driver build job (manual dispatch / release tag) on a Windows runner with WDK + signing secrets.
-- [ ] Configure GitHub Secrets for Android release signing (`ANDROID_KEYSTORE_B64`, passwords, key alias) and verify [release.yml](../.github/workflows/release.yml) produces signed `app-release.apk`.
+- [ ] Configure GitHub Secrets for Android release signing (`PHONECAM_KEYSTORE_BASE64`, `PHONECAM_KEYSTORE_PASSWORD`, `PHONECAM_KEY_ALIAS`, `PHONECAM_KEY_PASSWORD`) and verify [release.yml](../.github/workflows/release.yml) produces signed `app-release.apk`.
+- [x] Build portable v2 preview archives with Rust dependency SBOMs and SHA-256 checksums.
 - [ ] Build native installers / packages:
-  - [ ] **Windows 11:** WiX or NSIS installer bundling `phonecam-ui.exe`, `phonecam-v2.exe`, FFmpeg (check LGPL/GPL build license flags!), `PhoneCamMfSource.dll`, and signed `PhoneCamVirtualAudioDriver` (`.inf`/`.cat`/`.sys`).
+  - [ ] **Windows 11:** WiX or NSIS installer bundling `phonecam-ui.exe`, `phonecam-v2.exe`, `PhoneCamMfSource.dll`, and signed `PhoneCamVirtualAudioDriver` (`.inf`/`.cat`/`.sys`).
   - [ ] **Linux:** `.deb` (Debian/Ubuntu), `.rpm` (Fedora), Arch `PKGBUILD`, and/or AppImage with dynamic `v4l2loopback` setup script (`mokutil --sb-state` warning when Secure Boot is enabled) and `pipewire` / `gstreamer` recommendations.
-- [ ] Add reproducible checksums (`SHA256SUMS`), SBOM generation, and signed release notes in `release.yml`.
+- [ ] Add release signing and build provenance for public installers.
+- [ ] If a future installer redistributes FFmpeg, review the exact build and its licensing and source distribution obligations. [FFmpeg licensing](https://ffmpeg.org/legal.html)
 
 ---
 
@@ -90,7 +92,8 @@ Single consolidated checklist of everything left to ship PhoneCam v2 to producti
 - [ ] **USB / `adb forward` transport option in v2:** add optional `adb` port-forwarding transport helper feeding the exact same `mTLS TCP` framing loop (keeps zero WebRTC).
 - [ ] **Native Linux PipeWire video sink:** replace optional `gst-launch-1.0 pipewiresink` subprocess with `pipewire-rs` (or keep GStreamer as fallback) to remove the extra process on Linux.
 - [ ] **System tray & background daemon:** optional minimize-to-tray so `PhoneCam` and `PhoneCam Mic` stay available across apps even when the main window is closed; clean startup/autostart toggle.
-- [ ] **Multi-phone selector & device unpairing UI:** surface `PairedStore` list, rename/remove device, and show TLS fingerprint verification.
+- [ ] **Multi-phone selector and pairing UI:** expose the device list, rename, and trust removal in the desktop UI. The CLI already provides `paired` and `forget`.
+- [ ] **Shared session engine:** the CLI and GUI share the transport and capture acknowledgement logic. Consolidate the remaining media lifecycle and recording error handling.
 - [ ] **Structured logging & crash diagnostics:** add `tracing` + rotating log file inside `state_dir/logs/` and bundle logs via `phonecam-v2 doctor --bundle`.
 - [ ] **Update `install.sh` / launcher cutover:** keep v1 Blood/Python intact until v2 passes the live phone + Windows 11 matrix above; then switch default desktop entry to `phonecam-ui` and archive v1.
 

@@ -69,6 +69,10 @@ flowchart LR
 
 ## Installation
 
+The Rust desktop preview is available separately for Linux and Windows 11.
+See [v2 setup and build instructions](v2/README.md) for requirements and feature
+availability.
+
 ### 1. Linux Desktop (One Command)
 
 Run this in a terminal to install all required runtime dependencies (`pacman`, `apt`, or `dnf`), configure the `v4l2loopback` virtual webcam for Google Meet / Zoom, verify the release SHA-256 checksum, and add **PhoneCam** to your application launcher:
